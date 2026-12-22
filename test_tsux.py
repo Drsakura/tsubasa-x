@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from urllib.parse import urlsplit, unquote
 from unittest.mock import patch
 import tsux as t
 from tsux import confirm as real_confirm
@@ -16,7 +17,13 @@ from tsux import confirm as real_confirm
 
 def line(i='01', port='15300-15307'):
     return dict(id=i, name='香港 HK-'+i, host='hk.example.org', ports=port,
-                key='f'*64, mbps=0, fec=True)
+                key='f'*64, mbps=0, fec=True, profile=t.PROFILE)
+
+
+def legacy(i='01', port='15300-15307'):
+    result=line(i,port)
+    del result['profile']
+    return result
 
 
 class Tests(unittest.TestCase):
@@ -116,7 +123,7 @@ class Tests(unittest.TestCase):
     def test_rc2_update_keeps_line_and_core(self):
         marker=t.BASE/'installed.json'
         meta=dict(version='0.1.0-rc.2',core=t.CORE_VERSION,init='systemd',host='hk.example.org')
-        t.write_json(marker,meta); t.persist(line())
+        t.write_json(marker,meta); t.persist(legacy())
         t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'official core')
         t.BIN.write_bytes(b'old'); digest=hashlib.sha256(t.BIN.read_bytes()).hexdigest()
         original={f:f.read_bytes() for f in [t.CORE,t.BASE/'01.toml',t.BASE/'01.json']}
@@ -144,7 +151,7 @@ class Tests(unittest.TestCase):
         t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
         with patch.object(t,'change') as change,patch('builtins.input',side_effect=['','15300']):
             d=t.add(t.parser().parse_args(['add']))
-            self.assertEqual(d['name'],'线路-01')
+            self.assertEqual(t.node_name(d),'Tsu-X (hk.example.org:15300)')
             change.assert_called_once_with(d)
 
     def use_rc(self):
@@ -208,13 +215,98 @@ class Tests(unittest.TestCase):
         self.assertRaises(t.Error,t.change,line('02','15307-15312'))
         self.assertEqual(list(t.records()),['01'])
 
-    def test_allocation(self):
+    def test_single_node_even_if_stopped(self):
         t.persist(line())
-        with patch.object(t,'routes',return_value=[t.network('02')]):
-            d=t.new_line('工作机','192.0.2.7','26000')
-        self.assertEqual(d['id'],'03')
-        self.assertEqual(len(d['key']),64)
-        self.assertNotEqual(d['key'],line()['key'])
+        self.assertRaisesRegex(t.Error,'一个节点',t.new_line,'工作机','192.0.2.7','26000')
+        self.assertRaisesRegex(t.Error,'一个节点',t.change,line('02','26000'))
+        self.assertEqual(t.records(),{'01':line()})
+
+    def test_no_silent_fallback(self):
+        with patch.object(t,'routes',return_value=[t.ipaddress.ip_network('10.9.0.0/16')]):
+            self.assertRaisesRegex(t.Error,'重叠',t.new_line,'工作机','192.0.2.7','26000')
+            self.assertRaisesRegex(t.Error,'重叠',t.change,line())
+        self.assertFalse(t.records())
+
+    def test_cross_vps_nodes(self):
+        a,b=[t.new_line('自用','node'+x+'.example.org','26000') for x in ('a','b')]
+        self.assertEqual(t.network(a),t.network(b))
+        self.assertNotEqual(a['key'],b['key'])
+        self.assertNotEqual(t.node_name(a),t.node_name(b))
+        self.assertEqual(t.node_name(a),t.node_name({**a,'key':'c'*64}))
+        for d in (a,b):
+            uri=urlsplit(t.link(d))
+            self.assertEqual((uri.username,uri.hostname,uri.port),(d['key'],d['host'],26000))
+            self.assertEqual(unquote(uri.fragment),t.node_name(d))
+            self.assertIn('10.9.0.2/32',t.rule_specs(d,'eth0')[2][2])
+        self.assertRaises(t.Error,t.validate,{**a,'fec':False})
+
+    def test_legacy_migration_and_rollback(self):
+        d={**legacy('03'),'fec':False}
+        t.persist(d)
+        initial=t.server(d)
+        self.assertIn('10.90.3.2/24',t.client(d))
+        self.assertRaises(t.Error,t.link,d)
+        with patch.object(t,'running',return_value=False),patch.object(t,'enabled',return_value=True),patch.object(t,'stop'),patch.object(t,'start') as start:
+            t.migrate()
+            self.assertEqual(t.get('03'),{**d,'profile':t.PROFILE,'fec':True})
+            self.assertIn('10.9.0.1/24',t.server(t.get('03')))
+            t.migrate(True)
+            self.assertEqual(t.get('03'),d)
+            self.assertEqual((t.BASE/'03.toml').read_bytes(),initial.encode())
+            start.assert_not_called()
+
+    def test_migration_refusals(self):
+        t.persist(legacy())
+        with patch.object(t,'confirm',return_value=False):
+            self.assertRaises(t.Error,t.migrate)
+        with patch.object(t,'routes',return_value=[t.STANDARD_NET]):
+            self.assertRaises(t.Error,t.migrate)
+        self.assertEqual(t.get(1),legacy())
+        self.assertFalse((t.BASE/'migration.json').exists())
+        t.persist(legacy('02','30000'))
+        self.assertRaises(t.Error,t.migrate)
+
+    def test_no_rollback_over_later_edits(self):
+        t.write_json(t.BASE/'migration.json',legacy())
+        d={**line(),'key':'1'*64}
+        t.persist(d)
+        self.assertRaisesRegex(t.Error,'拒绝覆盖',t.migrate,True)
+        self.assertEqual(t.get(1),d)
+
+    def test_client_exports_and_menu_follow_profile(self):
+        self.assertEqual(t.primary_action([])[1],'add')
+        self.assertEqual(t.primary_action([legacy()])[1],'migrate')
+        self.assertEqual(t.primary_action([line()])[1],'guide')
+        t.write_json(t.BASE/'installed.json',{})
+        t.persist(line())
+        with contextlib.redirect_stderr(io.StringIO()):
+            t.dispatch(t.parser().parse_args(['link']))
+        self.assertEqual(self.printed.getvalue().strip(),t.link(line()))
+        self.printed.seek(0);self.printed.truncate()
+        t.dispatch(t.parser().parse_args(['config']))
+        self.assertEqual(self.printed.getvalue(),t.client(line()))
+
+    def test_restore_single_legacy_standardizes(self):
+        old={**legacy(),'fec':False}
+        item=dict(line=old,online=False,boot=False)
+        file=t.BASE/'saved.json'
+        t.write_json(file,dict(format=1,core=t.CORE_VERSION,items=[item]))
+        t.restore(file)
+        self.assertEqual(t.get(1),line())
+
+    def test_migration_start_failure(self):
+        d=legacy(); t.persist(d)
+        with patch.object(t,'running',return_value=True),patch.object(t,'enabled',return_value=True),patch.object(t,'stop'),patch.object(t,'start',side_effect=[t.Error('failed'),None]) as start:
+            self.assertRaisesRegex(t.Error,'已回滚',t.migrate)
+            self.assertEqual(start.call_args.args[0],d)
+        t.in_sync(d)
+        self.assertEqual(t.get(1),d)
+
+    def test_old_firewall_journal_keeps_old_cidr(self):
+        t.write_json(t.rules_path('01'),{'dev':'eth0','ports':'15300'})
+        self.assertIn('10.90.1.2/32',t.load_rules('01')[2][2])
+        t.write_json(t.rules_path('01'),{'dev':'eth0','ports':'15300','profile':t.PROFILE})
+        self.assertIn('10.9.0.2/32',t.load_rules('01')[2][2])
 
     def test_auto_port_excludes_reserved(self):
         with patch.object(Path,'read_text',side_effect=['32768 60999','15000-32699,61000-65535']), patch.object(t,'occupied',return_value={32704:[]}):
@@ -233,15 +325,18 @@ class Tests(unittest.TestCase):
             self.skipTest('TOML 独立解析测试需 Python 3.11+')
         d={**line(),'mbps':100}
         s,c=tomllib.loads(t.server(d)),tomllib.loads(t.client(d))
-        self.assertEqual(s['password'],c['password'])
+        self.assertNotIn('password',c)
+        self.assertEqual(s['password'],urlsplit(c['nodes'][0]).username)
         self.assertEqual(s['listen'],'0.0.0.0:15300-15307')
         self.assertEqual(s['max-rate'],'100M')
-        self.assertEqual(s['tun-addr'],'10.90.1.1/24')
-        self.assertEqual(c['tun-addr'],'10.90.1.2/24')
+        self.assertEqual(s['tun-addr'],'10.9.0.1/24')
+        self.assertEqual(c['tun-addr'],'10.9.0.2/24')
         self.assertFalse(s['cc'] or s['gateway'])
         self.assertTrue(s['streams'] and c['streams']['tcp'])
         self.assertEqual(s['fec'],c['fec']['enabled'])
-        self.assertEqual(c['exits'],['香港 HK-01=hk.example.org:15300'])
+        self.assertNotIn('exits',c)
+        self.assertEqual(c['nodes'],[t.link(d)])
+        self.assertEqual(c['active'],t.node_name(d))
         self.assertIn('%20HK-01',t.link(d))
         self.assertNotIn(d['key'],t.SERVICE)
 
@@ -285,14 +380,15 @@ class Tests(unittest.TestCase):
         self.assertRaises(t.Error,t.restore,f)
         self.assertEqual(t.get(1)['name'],'外部数据')
 
-    def test_backup_rolls_back_new_lines(self):
-        t.persist(line())
-        t.persist(line('02','26000'))
+    def test_backup_rejects_multiple_before_writing(self):
+        t.persist(legacy())
+        t.persist(legacy('02','26000'))
         with patch.object(t,'running',return_value=True), patch.object(t,'enabled',return_value=True):
             f=t.backup()
         t.drop_files('01'); t.drop_files('02')
-        with patch.object(t,'start',side_effect=[None,t.Error('fail')]), patch.object(t,'system'):
-            self.assertRaises(t.Error,t.restore,f)
+        with patch.object(t,'change') as change:
+            self.assertRaisesRegex(t.Error,'多节点',t.restore,f)
+            change.assert_not_called()
         self.assertEqual(t.records(),{})
 
     def test_firewall_ownership(self):
@@ -301,7 +397,7 @@ class Tests(unittest.TestCase):
         self.assertIn('udp',a[-1][2])
         self.assertTrue(all('tsubasa-x:01' in args for _,_,args in a))
         self.assertFalse(any(rule in a for rule in b))
-        self.assertIn('10.90.1.2/32',a[2][2])
+        self.assertIn('10.9.0.2/32',a[2][2])
 
     def fake_net(self):
         rules=[]
@@ -322,9 +418,9 @@ class Tests(unittest.TestCase):
         self.stack.enter_context(patch.object(t,'run',side_effect=sysctl))
         return rules,fwd
 
-    def test_two_instances_network(self):
+    def test_two_legacy_instances_cleanup(self):
         rules,fwd=self.fake_net()
-        d=line(); b=line('02','25000')
+        d=legacy(); b=legacy('02','25000')
         t.persist(d); t.persist(b)
         t.net_up(d); t.net_up(b)
         self.assertEqual(len(rules),8)

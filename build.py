@@ -13,7 +13,7 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从 RC.2 更新管理器，不动核心和线路。'
+    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 更新管理器，不动核心和线路；再选 1 迁移旧网段。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi

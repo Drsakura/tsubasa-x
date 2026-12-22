@@ -7,7 +7,7 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从 RC.2 更新管理器，不动核心和线路。'
+    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 更新管理器，不动核心和线路；再选 1 迁移旧网段。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
@@ -93,8 +93,12 @@ import unicodedata
 from urllib.parse import quote
 from urllib.request import urlopen
 
-VERSION = '0.1.0-rc.3'
+VERSION = '0.1.0-rc.4'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
+RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
+PROFILE = 'tun-v1'
+STANDARD_NET = ipaddress.ip_network('10.9.0.0/24')
+ONE_ONLY = '每台 VPS 只管理一个节点。请用菜单 3 修改现有节点；要增加节点，请在另一台 VPS 安装。'
 CORE_VERSION = '301.01'
 HASHES = {
     'amd64': '274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e',
@@ -318,7 +322,9 @@ def hostname(s):
 
 
 def validate(d):
-    need(isinstance(d, dict) and set(d) == {'id','name','host','ports','key','mbps','fec'}, '线路记录格式不符')
+    need(isinstance(d, dict) and set(d)-{'profile'} == {'id','name','host','ports','key','mbps','fec'}, '线路记录格式不符')
+    if 'profile' in d:
+        need(d['profile'] == PROFILE and d['fec'] is True, '统一节点要求 tun-v1 配置并开启 FEC')
     need(ident(d['id']) == d['id'], 'ID 格式错误')
     need(isinstance(d['name'], str) and re.fullmatch(r'[\w .()\-]{1,48}', d['name']) and d['name'].strip(), '备注限 1–48 个中英文、数字、空格、点、括号、短横线和下划线')
     hostname(d['host'])
@@ -344,8 +350,23 @@ def get(n):
     return d
 
 
-def network(i):
-    return ipaddress.ip_network(f'10.90.{int(ident(i))}.0/24')
+def network(d):
+    # Pre-RC.4 records and firewall journals have no profile. Never reinterpret
+    # their addresses on a manager-only update or during old-rule removal.
+    if 'profile' not in d:
+        return ipaddress.ip_network(f"10.90.{int(ident(d['id']))}.0/24")
+    need(d['profile'] == PROFILE, '未知网段配置，拒绝操作')
+    return STANDARD_NET
+
+
+def check_standard_net():
+    need(not any(STANDARD_NET.overlaps(net) for net in routes()),
+         f'{STANDARD_NET} 与此 VPS 的已有路由重叠。为保证客户端可切换，不自动改用其他网段。')
+
+
+def node_name(d):
+    # Bind the visible name to the endpoint, not to a password or the local ID.
+    return f"{d['name']} ({endpoint(d).lower()})"
 
 
 def service(i):
@@ -434,7 +455,7 @@ def main_pid(i):
 
 def server(d):
     validate(d)
-    addr = network(d['id'])[1]
+    addr = network(d)[1]
     rate = f'max-rate = "{d["mbps"]}M"\n' if d['mbps'] else ''
     # Network hooks own NAT and forwarding; never let a second component undo them.
     return f'''{MARK}
@@ -458,10 +479,13 @@ def endpoint(d):
 
 def client(d):
     validate(d)
+    if d.get('profile') == PROFILE:
+        credentials = f'nodes = ["{link(d)}"]\nactive = "{node_name(d)}"'
+    else:
+        credentials = f'password = "{d["key"]}"\nexits = ["{d["name"]}={endpoint(d)}"]'
     return f'''# yamabiko · {d['name']} · 私密配置，请勿公开
-password = "{d['key']}"
-exits = ["{d['name']}={endpoint(d)}"]
-tun-addr = "{network(d['id'])[2]}/24"
+{credentials}
+tun-addr = "{network(d)[2]}/24"
 control = "127.0.0.1:9301"
 transport = "udp"
 
@@ -479,7 +503,8 @@ udp = false
 
 def link(d):
     validate(d)
-    return f"tsubasa://{d['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(d['name'], safe='')}"
+    need(d.get('profile') == PROFILE, '旧网段不能直接混入新节点，请先执行 tsux migrate，或用菜单 7 导出原配置。')
+    return f"tsubasa://{d['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(node_name(d), safe='')}"
 
 
 def running(i):
@@ -558,19 +583,12 @@ def routes():
             if x.get('dst') not in (None,'default','0.0.0.0/0')]
 
 
-def new_line(name, host, port='', rate=0, fec=True):
-    lines = records()
-    nets = routes()
-    for n in range(1,255):
-        i = ident(n)
-        if i in lines or (BASE / (i+'.toml')).exists() or (Path('/sys/class/net') / interface(i)).exists():
-            continue
-        if not any(network(i).overlaps(net) for net in nets):
-            break
-    else:
-        raise Error('10.90.0.0/16 内没有可分配的独立 /24 网段')
-    spec = port_text(ports(port)) if port else auto_ports(lines)
-    return validate(dict(id=i, name=name.strip(), host=host, ports=spec, key=secrets.token_hex(32), mbps=rate, fec=fec))
+def new_line(name, host, port='', rate=0):
+    need(not records(), ONE_ONLY)
+    check_standard_net()
+    spec = port_text(ports(port)) if port else auto_ports({})
+    return validate(dict(id='01', name=name.strip() or 'Tsu-X', host=host, ports=spec,
+                         key=secrets.token_hex(32), mbps=rate, fec=True, profile=PROFILE))
 
 
 def persist(d):
@@ -635,6 +653,14 @@ def change(d, old=None, online=True, boot=True):
     validate(d)
     i = d['id']
     lines = records()
+    if old is None:
+        need(not lines, ONE_ONLY)
+        need(d.get('profile') == PROFILE, '旧版单节点备份需先转换为统一配置')
+        check_standard_net()
+    elif old.get('profile') != d.get('profile'):
+        need(len(lines)==1, ONE_ONLY)
+        if d.get('profile') == PROFILE:
+            check_standard_net()
     need(lines.get(i) == old, '磁盘记录已改变，请重新操作')
     check_ports(ports(d['ports']), lines, i)
     need(not any(x['name'] == d['name'] and k != i for k,x in lines.items()), '备注重复')
@@ -681,6 +707,7 @@ def remove(i):
     stop(i)
     system('disable',i)
     drop_files(i)
+    (BASE/'migration.json').unlink(missing_ok=True)
 
 
 def extract_core(blob, arch):
@@ -756,15 +783,22 @@ def update_ui():
     if meta.get('version') == VERSION and new == old:
         print('  已是当前版本，未修改。')
         return
-    need(meta.get('version')=='0.1.0-rc.2' and hashlib.sha256(old).hexdigest()==RC2_SHA256,
-         '仅支持原版 RC.2。管理器版本不同或文件被修改，未覆盖。')
+    expected = {'0.1.0-rc.2':RC2_SHA256,'0.1.0-rc.3':RC3_SHA256}.get(meta.get('version'))
+    need(expected and hashlib.sha256(old).hexdigest()==expected,
+         '仅支持原版 RC.2 / RC.3。管理器版本不同或文件被修改，未覆盖。')
+    lines = records()
+    need(len(lines)<=1, '检测到多个旧实例。保留当前版本和所有线路；请先在旧管理器自行整理到单节点。')
+    for d in lines.values():
+        in_sync(d)
+        if OPENRC:
+            check_init(d['id'])
     need(meta.get('init') == ('openrc' if OPENRC else 'systemd'), '服务管理方式发生变化，停止更新。')
-    heading('Tsubasa-X   /   更新终端菜单')
+    heading('Tsubasa-X   /   更新单节点管理器')
     print(f'  {meta["version"]}  →  {VERSION}   ·   核心 {CORE_VERSION} 不变')
     print('  仅更新 tsux 和版本记录，不改线路、不重启服务。\n')
     need(confirm('备份旧版并更新管理器？',default=True), '已取消，旧版继续可用。')
     with working('备份并校验管理器'):
-        folder = BASE/'backups'/'rc2-manager'
+        folder = BASE/'backups'/('rc'+meta['version'][-1]+'-manager')
         folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         atomic(folder/'tsux',old,0o700)
         atomic(folder/'installed.json',marker.read_bytes())
@@ -777,6 +811,8 @@ def update_ui():
             atomic(marker,(folder/'installed.json').read_bytes())
             raise
     print(paint('  ✓ 菜单已更新，线路未重启。','32'))
+    if lines:
+        print('  原网段不变。需要与其他 VPS 共用客户端时，选 1 迁移；会先备份并要求确认。')
 
 
 def install(args):
@@ -799,9 +835,11 @@ def install(args):
         units = run('systemctl','list-unit-files','--no-legend','--no-pager','tsubasa-x@*.service',allowed=(0,1))
         need(not units.stdout.strip() and not units.stderr.strip(), '存在同名 systemd 服务或无法核实，停止安装')
     need(not records() and not list(BASE.glob('*.toml')), '已有配置，拒绝接管')
+    if not args.install_only:
+        check_standard_net()
     host = hostname(args.host.strip()) if args.host else ask_host()
     args.host = host
-    print('\n  仅管理新建线路，不接管其他服务。')
+    print('\n  每台 VPS 一个节点 · 统一客户端 10.9.0.2/24 · 不接管其他服务。')
     print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
     print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
@@ -847,13 +885,13 @@ def install(args):
         except Exception as e:
             print(f'网络优化未完成：{e}')
     if not args.install_only and (args.name or not args.accept_rc):
-        heading('03 / 03    创建第一条线路')
+        heading('03 / 03    创建本机节点')
         try:
             d = add(args)
         except FAILURES as e:
             raise Error(f'{e}。管理器已安装，输入 tsux 重新添加，无需重装。') from e
         if not args.accept_rc:
-            print('  密码已隐藏。请在安全终端选择菜单 7 查看完整配置。')
+            print('  第一次使用选 7 获取完整配置；已有统一配置选 8，只追加链接。')
             if terminal():
                 input('\n  按回车进入管理菜单 … ')
 
@@ -891,7 +929,7 @@ def firewall_check():
 def rule_specs(d, dev):
     i = d['id']
     iface = interface(i)
-    src = str(network(i)[2]) + '/32'
+    src = str(network(d)[2]) + '/32'
     tag = ['-m','comment','--comment','tsubasa-x:'+i]
     return [
         ('filter','FORWARD',['-i',iface,'-o',dev,'-s',src,*tag,'-j','ACCEPT']),
@@ -917,7 +955,10 @@ def load_rules(i):
     state = read_json(rules_path(i))
     dev = state['dev']
     need(isinstance(dev,str) and re.fullmatch(r'[\w.:\-]{1,15}',dev), '无法识别原网卡')
-    return rule_specs(dict(id=i,ports=port_text(ports(state['ports']))),dev)
+    spec = dict(id=i,ports=port_text(ports(state['ports'])))
+    if 'profile' in state:
+        spec['profile'] = state['profile']
+    return rule_specs(spec,dev)
 
 
 def net_down(i):
@@ -952,12 +993,15 @@ def net_up(d):
     firewall_check()
     dev = wan()
     need(not (Path('/sys/class/net') / interface(i)).exists(), '网卡名称冲突')
-    need(not any(network(i).overlaps(net) for net in routes()), '隧道网段与本机路由冲突')
+    need(not any(network(d).overlaps(net) for net in routes()), '隧道网段与本机路由冲突')
     bind_check(ports(d['ports']))
     net_down(i)
     specs = rule_specs(d,dev)
     need(not any(ipt(spec,'-C') for spec in specs), '检测到未登记的同名防火墙规则，拒绝接管')
-    write_json(rules_path(i), {'dev':dev,'ports':d['ports']})
+    state = {'dev':dev,'ports':d['ports']}
+    if 'profile' in d:
+        state['profile'] = d['profile']
+    write_json(rules_path(i), state)
     try:
         if output('sysctl','-n','net.ipv4.ip_forward') != '1':
             atomic(FORWARD_LEASE, MARK)
@@ -1088,6 +1132,7 @@ def backup():
 def restore(file):
     data = read_json(Path(file))
     need(data['format'] == 1 and data['core'] == CORE_VERSION and isinstance(data['items'],list), '备份版本不匹配')
+    need(len(data['items']) <= 1, '多节点备份不能在单节点版恢复，未写入任何数据。')
     lines = records()
     pending = []
     for item in data['items']:
@@ -1095,8 +1140,11 @@ def restore(file):
         need(type(item['online']) is bool and type(item['boot']) is bool, '备份状态无效')
         if lines.get(d['id']) == d:
             continue
-        need(d['id'] not in lines and all(x['name']!=d['name'] for x in lines.values()), '已有同名或同 ID 的不同线路，拒绝覆盖')
-        check_ports(ports(d['ports']),lines)
+        need(not lines, ONE_ONLY)
+        if 'profile' not in d:
+            print('  旧版备份将按统一地址 10.9.0.2/24、FEC 开启恢复。原客户端配置需要更新。')
+            d = {**d, 'profile':PROFILE, 'fec':True}
+            item = {**item, 'line':d}
         lines[d['id']] = d
         pending.append(item)
     if not pending:
@@ -1115,16 +1163,48 @@ def restore(file):
     print('已恢复：', ', '.join(added))
 
 
+def migrate(rollback=False):
+    lines = records()
+    need(len(lines)==1,'仅支持已有一条线路的 VPS。')
+    old = next(iter(lines.values()))
+    in_sync(old)
+    path = BASE/'migration.json'
+    if rollback:
+        need(path.is_file(),'没有可还原的迁移记录。')
+        original = validate(read_json(path))
+        need('profile' not in original and old == {**original,'profile':PROFILE,'fec':True},
+             '迁移后节点已更改或不再匹配，拒绝覆盖。')
+        target = original
+        need(not any(network(target).overlaps(net) for net in routes()), '原网段已被占用，无法还原')
+    else:
+        if old.get('profile') == PROFILE:
+            print('  已是统一节点。首次配置选 7，追加到现有节点列表选 8。')
+            return
+        check_standard_net()
+        target = {**old, 'profile':PROFILE, 'fec':True}
+    print(f"  {old['name']}  ·  {endpoint(old)}  ·  端口、密码、自启状态不变")
+    print(f"  客户端地址：{network(old)[2]}/24 → {network(target)[2]}/24，FEC：{'开' if target['fec'] else '关'}")
+    need(confirm('备份并切换网段？运行中的节点将短暂断开，需同步更新客户端。'), '已取消，未改动节点。')
+    backup()
+    if not rollback:
+        write_json(path,old)
+    change(target,old)
+    if rollback:
+        path.unlink()
+        print('  已恢复原网段，请使用原客户端配置。')
+    else:
+        print('  迁移完成。首次配置选 7，追加节点选 8。回退：tsux migrate --rollback')
+
+
 def add(args):
-    name = args.name or input('  线路备注   [回车自动命名]：').strip()
+    need(not records(), ONE_ONLY)
+    name = args.name or input('  节点备注   [回车自动命名]：').strip()
     default = read_json(BASE / 'installed.json')['host']
     spec = args.port if args.port is not None else ('' if args.name else input('  UDP 端口   [回车分配连续 8 个]：').strip())
-    d = new_line(name or '线路', args.host or default, spec, args.rate, not args.no_fec)
-    if not name:
-        d['name'] = '线路-'+d['id']
+    d = new_line(name, args.host or default, spec, args.rate)
     with working('创建网卡、放行端口并检查监听'):
         change(d)
-    print(paint(f"\n  ✓ 线路 {d['id']} 已启动",'32')+f"   {d['name']}")
+    print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
     print(f"  配置  tsux config {d['id']}     链接  tsux link {d['id']}\n")
     return d
@@ -1136,10 +1216,6 @@ def edit(d):
         text = input(f'{label} [{d[key]}]：').strip()
         if text:
             next_d[key] = int(text) if key == 'mbps' else text
-    fec = input(f"FEC [{'on' if d['fec'] else 'off'}] (on/off)：").strip().lower()
-    need(fec in ('','on','off'), 'FEC 必须为 on 或 off')
-    if fec:
-        next_d['fec'] = fec == 'on'
     validate(next_d)
     if next_d == d:
         print('  未作更改。')
@@ -1218,7 +1294,8 @@ def details(d):
     i = d['id']
     state,color = STATE.get(state_of(i),('未知','33'))
     print(f"  {i}  {d['name']}    {paint(state,color)}\n")
-    for field,value in [('服务器',d['host']),('UDP 端口',d['ports']),('客户端 IP',str(network(i)[2])+'/24'),
+    for field,value in [('服务器',d['host']),('UDP 端口',d['ports']),('客户端 IP',str(network(d)[2])+'/24'),
+                        ('导入模式',node_name(d) if 'profile' in d else '旧网段，请选 1 迁移'),
                         ('隧道网卡',interface(i)),('开机自启','开启' if enabled(i) else '关闭'),
                         ('FEC 修复','开启' if d['fec'] else '关闭'),('下行限速',str(d['mbps'])+' Mbps' if d['mbps'] else '不限')]:
         print('  '+cell(field,14)+value)
@@ -1254,6 +1331,8 @@ def dispatch(a):
         return list_lines(a.json)
     if cmd == 'add':
         return add(a)
+    if cmd == 'migrate':
+        return migrate(a.rollback)
     if cmd == 'firewall':
         with lock('network',wait=True):
             return firewall(a.action)
@@ -1278,7 +1357,12 @@ def dispatch(a):
                 healthy(d)
         print('本地检查结束，未验证云安全组和客户端连通性。')
         return
-    d = get(a.id)
+    if a.id is None:
+        lines = records()
+        need(len(lines)==1, '未找到唯一节点，请先执行 tsux list。')
+        d = next(iter(lines.values()))
+    else:
+        d = get(a.id)
     i = d['id']
     if cmd == 'edit':
         edit(d)
@@ -1311,23 +1395,24 @@ def dispatch(a):
         else:
             print(client(d),end='')
     elif cmd in ('link','qr'):
-        print(f"注意：链接含密钥，不携带隧道地址 {network(i)[2]}/24 或 FEC={d['fec']}；优先用 tsux config {i}。",file=sys.stderr)
+        uri = link(d)
+        print('链接含密钥，仅追加到 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tsux config。',file=sys.stderr)
         if cmd == 'link':
-            print(link(d))
+            print(uri)
         else:
             need(shutil.which('qrencode'), '请先安装 qrencode')
-            subprocess.run(['qrencode','-t','ANSIUTF8'],input=link(d),text=True,check=True)
+            subprocess.run(['qrencode','-t','ANSIUTF8'],input=uri,text=True,check=True)
     elif cmd == 'info':
         if getattr(a,'interactive',False):
             return details(d)
-        print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(i)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
+        print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(d)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
     elif cmd == 'log':
         log_cmd = ['tail','-n','60','-f',str(LOG_DIR/(i+'.log'))] if OPENRC else ['journalctl','--no-pager','-u',service(i),'-n','60','-f']
         subprocess.run(log_cmd,check=True)
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='tsux',description='Tsubasa-X · 单机多线路管理，直接运行打开中文菜单')
+    p = argparse.ArgumentParser(prog='tsux',description='Tsubasa-X · 一机一节点，直接运行打开中文菜单')
     p.add_argument('--version',action='version',version=VERSION+' / core '+CORE_VERSION)
     sub = p.add_subparsers(dest='cmd')
     for cmd in ('install','add'):
@@ -1336,7 +1421,6 @@ def parser():
         s.add_argument('--name')
         s.add_argument('--port')
         s.add_argument('--rate',type=int,default=0,help='Streams 下行上限 Mbps')
-        s.add_argument('--no-fec',action='store_true')
         if cmd == 'install':
             s.add_argument('--install-only',action='store_true')
             s.add_argument('--accept-rc',action='store_true')
@@ -1346,12 +1430,16 @@ def parser():
         sub.add_parser(cmd).add_argument('--json',action='store_true')
     for cmd in ('edit','del','reset','info','start','stop','restart','enable','disable','config','link','qr','log','_up','_down'):
         s = sub.add_parser(cmd)
-        s.add_argument('id',type=ident)
+        if cmd in ('link','qr','config','info'):
+            s.add_argument('id',type=ident,nargs='?')
+        else:
+            s.add_argument('id',type=ident)
         if cmd == 'config':
             s.add_argument('--out',help='以 0600 新建文件，不覆盖已有文件')
     sub.add_parser('firewall').add_argument('action',choices=['check','fix'],nargs='?',default='check')
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
+    sub.add_parser('migrate').add_argument('--rollback',action='store_true',help='还原未经修改的已迁移节点')
     for cmd in ('doctor','backup','uninstall','update-ui'):
         sub.add_parser(cmd)
     return p
@@ -1384,13 +1472,15 @@ ITEMS = {
 GROUPS = [('线路管理',(1,2,3,4,5,6,14)), ('连接与自启',(7,8,9,10,12,13,11)), ('系统维护',(15,16,17,18,19,20,21))]
 
 
-def shortcuts(w,compact):
+def shortcuts(w,compact,first_label='添加节点'):
+    def text(n):
+        return first_label if n == 1 else ITEMS[str(n)][0]
     def entry(n):
         number = paint(f'{n:>2}', '33' if n in (11,14,21) else '36')
-        return number+'  '+ITEMS[str(n)][0]
+        return number+'  '+text(n)
     if compact:
         cols = max(1,min(3,(w-2)//16))
-        items = [1,2,3,7,10,15]
+        items = [1,2,3,7,8,15]
         return ['  '+'    '.join(entry(n) for n in items[j:j+cols]) for j in range(0,6,cols)] + ['  '+paint('m')+'   全部操作']
     if w>=62:
         stride = (w-2)//3
@@ -1401,7 +1491,7 @@ def shortcuts(w,compact):
             line = '  '
             for _,ids in GROUPS:
                 n=ids[j]
-                label=ITEMS[str(n)][0]
+                label=text(n)
                 line += entry(n)+cell(label,stride-4)[len(label):]
             out.append(line.rstrip())
         return out
@@ -1411,16 +1501,24 @@ def shortcuts(w,compact):
         for j in range(0,len(ids),2 if w>=36 else 1):
             line = '  '+entry(ids[j])
             if w>=36 and j+1<len(ids):
-                label = ITEMS[str(ids[j])][0]
+                label = text(ids[j])
                 line += cell(label,w//2-5)[len(label):]+entry(ids[j+1])
             out.append(line)
         out.append('')
     return out
 
 
+def primary_action(rows):
+    if not rows:
+        return '添加节点','add'
+    if rows[0].get('profile') != PROFILE:
+        return '迁移网段','migrate'
+    return '导入指引','guide'
+
+
 def dashboard(rows,w,h,page,expanded):
     compact = (w<62 or h<21) and not expanded
-    actions = shortcuts(w,compact)
+    actions = shortcuts(w,compact,primary_action(rows)[0])
     if expanded and (w<62 or h<21):
         size = max(1,h-4)
         pages = max(1,(len(actions)+size-1)//size)
@@ -1449,9 +1547,15 @@ def draw_dashboard(text,first):
 
 
 def menu_action(p, pick, rows):
-    title,cmd = ITEMS[pick]
+    title,cmd = primary_action(rows) if pick=='1' else ITEMS[pick]
     args = cmd.split()
     heading(f'{pick}  /  {title}')
+    if cmd == 'guide':
+        print('  首台：选 7，保存完整 TOML 作为 yamabiko 的网卡配置。')
+        print('  其他 VPS：选 8，复制链接到「设置 → 表单 → 服务器 → 用链接添加」。')
+        print('  保持 10.9.0.2/24、FEC 开启。保存并按提示重启，之后在运行页切换。')
+        print('  原来使用 exits 的节点请先转成 nodes；不要拼接整份 TOML 或重复导入。')
+        return
     if 2 <= int(pick) <= 14:
         need(rows,'请先添加线路。')
         if len(rows)==1:
