@@ -60,6 +60,8 @@ cat > "$work/tsux.py" <<'TSUX_PY_END'
 FOOTER = '''TSUX_PY_END
 /usr/bin/python3 -I -B "$work/tsux.py" install "$@"
 if [ "$#" -eq 0 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
+# stdin now points at the terminal; never read the next keystrokes as shell code.
+exit 0
 }
 main "$@"
 '''
