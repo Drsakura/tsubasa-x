@@ -1,27 +1,43 @@
 # Tsubasa-X · `tsux`
 
-**0.1.0-rc.2 · 非官方 Linux 测试版** · 为自有 VPS 部署 Tsubasa。中文菜单，按端口管理独立线路，无需面板或数据库。支持 Debian / Ubuntu 的 systemd 和 Alpine Linux 的 OpenRC。
+**0.1.0-rc.3 · 非官方 Linux 测试版** · 为自有 VPS 部署 Tsubasa。中文菜单，按端口管理独立线路，无需面板或数据库。支持 Debian / Ubuntu 的 systemd 和 Alpine Linux 的 OpenRC。
+
+## 已装 RC.2？只更新管理菜单
+
+退出旧菜单后，在同一台 VPS 的 root 终端执行：
+
+```sh
+wget -O- https://raw.githubusercontent.com/Drsakura/tsubasa-x/f91d322b0063/install.sh | sh -s -- --update-ui
+```
+
+没有 wget 时把 `wget -O-` 换成 `curl -fsSL`。确认后仅替换原版 RC.2 的 `tsux` 并更新版本记录，旧文件备份在 `/etc/tsubasa-x/backups/rc2-manager/`。不重启线路、不下载核心、不修改线路或系统网络参数。旧脚本摘要不匹配则拒绝覆盖，新命令自检失败会尝试还原。无参数安装命令只打开已有菜单，不升级。
 
 ## 一行安装
 
 在测试 VPS 的 **root SSH 终端**里粘贴这一行。Debian、Ubuntu、Alpine 通用，无需预装 Bash 或手动上传文件。Alpine 可直接使用自带的 BusyBox `wget`。
 
 ```sh
-wget -O- https://raw.githubusercontent.com/Drsakura/tsubasa-x/3db3ea6bbe65/install.sh | sh
+wget -O- https://raw.githubusercontent.com/Drsakura/tsubasa-x/f91d322b0063/install.sh | sh
 ```
 
 如果提示 `wget: not found`，改用下面这行（二选一）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/3db3ea6bbe65/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/f91d322b0063/install.sh | sh
 ```
 
 1. 确认安装缺失依赖。脚本会自动选 `apt` 或 `apk`，无需手装 Python。
 2. 确认服务器地址。如果显示的公网 IP 正确，按回车；如果没有，填服务器公网 IPv4 或域名。不会调用公网 IP 查询服务。
-3. 确认安装候选版时输入 `y`。BBRv3 可选，不确定就回车跳过。线路名和 UDP 端口回车即可自动分配，也可以填 `15300` 或 `15300-15307`。
-4. 按提示查看完整 yamabiko 配置（含密码，勿公开）。云安全组需放行界面显示的 UDP 端口段。以后输入 **`tsux`** 即可管理。重复粘贴同一行会打开已安装版本的菜单，不会重装、升级或增加线路。
+3. 安装和只读 BBRv3 检查的提示写明“回车默认 Y”。修改全机 TCP 参数时默认 N，需明确输入 `y`。线路名和 UDP 端口回车即可自动分配，也可以填 `15300` 或 `15300-15307`。
+4. 在安全的终端选 `7` 并输入 `y` 查看完整 yamabiko 配置（含密码，勿公开）。云安全组需放行界面显示的 UDP 端口段。以后输入 **`tsux`** 即可管理。重复粘贴无参数安装命令会打开已安装版本的菜单，不会重装、升级或增加线路。
 
-> 这条命令以 root 执行固定提交的[安装脚本](https://github.com/Drsakura/tsubasa-x/blob/3db3ea6bbe6547a91ccc36061c650c064b86b3bc/install.sh)，会修改本机网络规则。建议先读脚本、保留控制台入口或快照。也可先下载并比对 SHA-256 `e0f66dd71d1255df8ee2fad003461e8a6e56874feb1b1e96c4770f427cdcd3fc`，再运行 `sh install.sh`。
+> 这条命令以 root 执行固定提交的[安装脚本](https://github.com/Drsakura/tsubasa-x/blob/f91d322b0063ba2ef4d769bc6aa93bb78ef49854/install.sh)，会修改本机网络规则。建议先读脚本、保留控制台入口或快照。也可先下载并比对 SHA-256 `76633fcef24fdc6332286562e99c65abf47ddc5993abcbdbc8cafe7deb6ab21c`，再运行 `sh install.sh`。
+
+## SSH 菜单操作
+
+宽屏显示三列分组。窄屏输入 `m` 展开或收起，仍可直接输入原编号。线路较多时用 `[` / `]` 翻页，按回车提交。只有一条线路时自动选中。执行结果会保留到你按回车，选 `0` 返回原终端。`17` 先查询当前系统，只在确认支持 BBRv3 后才询问是否修改全机设置。
+
+在 Netcatty 等支持 ANSI 的终端中有首屏展开和耗时操作的等待动画。`TSUX_NO_ANIMATION=1 tsux` 只关闭动效，`NO_COLOR=1 tsux` 关闭颜色，`TSUX_PLAIN=1 tsux` 禁用全部控制序列。`tsux list --json` 不带动画和颜色。
 
 ## 系统要求与可选参数
 
