@@ -29,6 +29,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 VERSION = '0.2.0-beta.1'
+WIRE_WARNING = '破坏性更新：310.29 仅支持 Wire v2。300/301 客户端无法连接，未适配的第三方客户端也将无法使用。'
 RC6_SHA256 = '55925744919c653a5d1c2852486942c365c87c4df212a389b5bdb289bb57ba8e'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
@@ -1185,7 +1186,8 @@ def switch_core(rollback=False, archive=None):
         need(not d or not any(f.exists() or f.is_symlink() for f in (peer_path(i),socket_path(i))), '发现非托管设备配置或控制接口')
         line = as_multi(d) if d else None
         print('  301.01 → 310.29（Wire v1 → v2）· 运行中的节点将中断。')
-        print('  所有 300/301 客户端将无法连接。请先准备 yamabiko 310.29，保留 SSH 或 VPS 控制台。')
+        print(paint('  '+WIRE_WARNING,'1;33'))
+        print('  请先确认所有设备都支持 Wire v2。不能确认时请取消，并保留独立 SSH 或 VPS 控制台。')
         print('  原密码和地址迁为默认设备。验证后再添加设备；有后续变更时禁止覆盖回滚。')
         need(confirm('已准备兼容客户端，备份并升级核心？'),'已取消')
         data = download(arch,archive)
@@ -1244,7 +1246,8 @@ def install(args):
         check_standard_net()
     host = hostname(args.host.strip()) if args.host else ask_host()
     args.host = host
-    print('\n  每台 VPS 一个节点 · 设备独立地址和密码 · Wire v2，需 yamabiko 310.29。')
+    print('\n'+paint('  '+WIRE_WARNING,'1;33'))
+    print('  每台 VPS 一个节点 · 设备独立地址和密码 · 推荐 yamabiko 310.29。')
     print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
     print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
@@ -2257,7 +2260,7 @@ def menu_overview(section, rows, d):
     if section == '4':
         notes = ['选 1 查询 GitHub · 不自动升级']
         if CORE_VERSION==OLD_CORE:
-            notes.append('可升至 310.29，需同步更换所有 Wire v1 客户端。')
+            notes.append(WIRE_WARNING)
         return [*version_lines(),*notes]
     if section == '3':
         return [*menu_system(), '仅调整系统 TCP，不更换内核。', 'BBR 不等于已确认 BBRv3。']

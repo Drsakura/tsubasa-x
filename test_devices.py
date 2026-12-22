@@ -299,6 +299,8 @@ class Devices(unittest.TestCase):
         self.migration(active=True)
         t.confirm.return_value=False
         self.assertRaisesRegex(t.Error,'已取消',self.cmd,'upgrade-core')
+        self.assertIn('破坏性更新',self.out.getvalue())
+        self.assertIn('第三方客户端',self.out.getvalue())
         t.download.assert_not_called();t.stop.assert_not_called()
         self.assertEqual(t.get(1),line())
 
