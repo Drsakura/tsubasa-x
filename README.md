@@ -1,22 +1,39 @@
-# Tsubasa-X（土拨鼠 X）· `tbsx`
+# Tsubasa-X（土拨鼠 X）
 
-> 自建 Tsubasa 节点的一键部署与终端管理工具。
->
-> **一台 VPS 一个节点，一条命令装好；以后用 `tbsx`，分享链接直接粘进 yamabiko 就能切换。**
+**给自建 Tsubasa 节点的一键部署与终端管理工具。**
 
-**0.1.0-rc.6 · 非官方 Linux 测试版**
+[![Version](https://img.shields.io/badge/version-0.1.0--rc.6-0f9d58?style=flat-square)](https://github.com/Drsakura/tsubasa-x)
+[![Core](https://img.shields.io/badge/core-Tsubasa%20301.01-0f9d58?style=flat-square)](https://github.com/AFK-in-RL/tsubasa/releases/tag/v301.01)
+[![Client](https://img.shields.io/badge/client-yamabiko-0f9d58?style=flat-square)](https://github.com/AFK-in-RL/yamabiko)
+[![Linux](https://img.shields.io/badge/platform-Linux-blue?style=flat-square)](#-环境要求与边界)
+
+> 底层协议：[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) · 桌面客户端：[AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) · 本项目：[Drsakura/tsubasa-x](https://github.com/Drsakura/tsubasa-x)
+
+> 一台 VPS 一个节点，一条命令装好；以后用 `tbsx`，分享链接直接粘进 yamabiko 就能切换。
 
 > **名字怎么记？** 项目正式名称仍是 **Tsubasa-X**，GitHub 仓库仍是 [`tsubasa-x`](https://github.com/Drsakura/tsubasa-x)。中文昵称叫 **土拨鼠 X**，命令行 `tbsx` 就是「土拨鼠 X」的拼音首字母。它只是方便记住和传播的中文叫法，不是上游官方名称。
 
-## 它帮你做什么
+---
 
-- 在 Debian、Ubuntu、Alpine VPS 上一行命令安装 Tsubasa 服务端。
-- 自动生成密码、配置网卡、放行 UDP 端口、开启转发和 NAT。
-- 创建完节点直接给出 `tsubasa://` 分享链接，复制进 yamabiko 即可。
-- 多台 VPS 的节点放在**同一份 yamabiko 配置**里，在客户端点击切换。
-- 之后不用背命令：输入 `tbsx` 打开中文菜单。
+## 🔗 相关仓库
 
-## 3 分钟上手
+Tsubasa-X 是独立的第三方部署工具，底层协议和客户端来自下面两个项目：
+
+| 项目 | 作用 | 仓库 |
+| --- | --- | --- |
+| **Tsubasa** | 底层 UDP 隧道协议、服务端核心 `tsubasa-tun` | [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) |
+| **yamabiko** | Windows / Linux 桌面客户端，支持多节点切换 | [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) |
+| **Tsubasa-X（土拨鼠 X）** | 一键安装、终端菜单、节点和防火墙管理 | [Drsakura/tsubasa-x](https://github.com/Drsakura/tsubasa-x) |
+
+## ✨ 它帮你做什么
+
+- 🚀 **一行安装**：在 Debian、Ubuntu、Alpine VPS 上自动安装 Tsubasa 服务端。
+- 🔐 **自动配置**：生成独立密码，创建 TUN 网卡，放行 UDP 端口，配置转发和 NAT。
+- 🔗 **链接优先**：创建完节点直接给出 `tsubasa://` 分享链接，复制进 yamabiko 即可。
+- 🌏 **多节点共存**：多台 VPS 的节点放在同一份 yamabiko 配置里，在客户端点击切换。
+- 🧭 **不用背命令**：输入 `tbsx` 打开中文菜单，常用操作都有快捷命令。
+
+## 🚀 三步开始
 
 ### 1. 在 VPS 上粘贴安装命令
 
@@ -67,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 - **已经能用的 yamabiko**：选 `1`，复制以 `tsubasa://` 开头的整行，直接追加节点。
 - 二维码需要 VPS 安装 `qrencode`，并且扫码工具认识这种链接；没有也可以直接选 `1`。
 
-## 把链接加进 yamabiko
+## 🖥️ 把节点加进 yamabiko
 
 保持 yamabiko 核心运行，在 GUI 中按下面路径操作：
 
@@ -86,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 
 只追加链接的前提是：客户端使用网卡模式，全局保持 `tun-addr = "10.9.0.2/24"`、FEC 开启、TCP 走流、UDP 走包。链接本身不携带这些全局设置。
 
-## 日常操作
+## ⚡ 日常操作
 
 不用记很多命令，记住 `tbsx` 就能进中文菜单。常用快捷命令：
 
@@ -108,7 +125,7 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 
 > 分享链接、二维码和完整配置都包含密码。只在可信终端查看，不要贴到公开群、录屏或日志里。
 
-## 多台 VPS 怎么用
+## 🌏 多台 VPS 怎么用
 
 每台 VPS 只管理一个节点，节点各自有独立的公网地址、端口和密码；所有新节点统一使用相同的客户端内网地址 `10.9.0.2/24` 和 FEC 设置。
 
@@ -120,7 +137,7 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 
 每台新 VPS 都执行同一行安装命令，创建成功后把 `tbsx link` 的链接追加到同一个 yamabiko 配置即可，不需要为每个节点复制一份 TOML。
 
-## 非交互安装与参数
+## 📦 非交互安装与参数
 
 ```sh
 sh install.sh --accept-rc --host hk.example.org --name '香港-自用' --port 15300-15307 --bbr
@@ -131,7 +148,17 @@ tbsx
 - `--archive /path/to/tsubasa-301.01-linux-amd64.tar.gz`：使用预先下载的官方包，仍会校验 SHA-256。
 - `--bbr`：仅在确认支持 BBRv3 时启用系统级优化；不替换内核、不重启机器。
 
-## 环境要求与边界
+## ❓ 常见问题
+
+**装完连不上？** 先确认云厂商安全组已经放行界面显示的 UDP 端口或端口段，再执行 `tbsx doctor` 和 `tbsx firewall check`。
+
+**为什么添加链接后旧节点看不到了？** 旧节点如果还在「共用一个密码的出口」（`exits`）里，会被新的 `nodes` 优先规则覆盖。先备份，把旧出口也转换成独立服务器节点，再保存。
+
+**端口或密码怎么改？** 执行 `tbsx edit 01`，或进入 `tbsx` 菜单修改；修改后重新导出分享链接。
+
+**会自动追最新版吗？** 不会。核心版本和校验值固定在脚本里，避免上游更新导致节点突然不可用。
+
+## 🧱 环境要求与边界
 
 - 目标系统：Debian / Ubuntu（systemd）和 Alpine Linux（OpenRC）；x86_64 或 aarch64。需要 root、systemd 或 OpenRC、可用的 `/dev/net/tun`、Python 3.10+、单一 IPv4 默认出口、iptables 或 iptables-nft。不支持普通 Docker 容器或没有运行 OpenRC 的最小根文件系统。
 - 云厂商安全组需要自行放行 UDP 端口；本机监听成功不等于公网一定可达。
@@ -141,7 +168,7 @@ tbsx
 - 当前验证情况：57 项离线回归测试通过；Alpine 3.25.1 虚拟机验证过多节点切换；Windows GUI、真实公网 VPS、ARM64 和 systemd 真机仍需按 [CHECKLIST.md](CHECKLIST.md) 验收。
 
 <details>
-<summary>技术细节与排查（需要时展开）</summary>
+<summary>🔧 技术细节与排查（需要时展开）</summary>
 
 - **固定版本**：核心锁定 [官方 v301.01](https://github.com/AFK-in-RL/tsubasa/releases/tag/v301.01)，Wire Protocol 为 1。脚本内置 AMD64 / ARM64 安装包 SHA-256，不自动追新；`-cc` 有已知问题，保持关闭。
 - **服务**：每台 VPS 一个托管节点。systemd 使用 `tsubasa-x@01` 和 journal；Alpine 使用 `tsubasa-x-01` 和 `/var/log/tsubasa-x/01.log`。日志在删除节点后保留，请自行安排轮转。使用 `tbsx log 01` 查看。
@@ -149,9 +176,10 @@ tbsx
 - **防火墙**：为避免上游网关重复管理转发，核心使用 `gateway=false`，由 systemd / OpenRC 钩子维护 IPv4 转发、NAT 和放行。规则带 `tsubasa-x:ID` 标记；停止、删除或启动失败时只清理对应规则，不清空链。启用 firewalld 或独立 nftables 服务时首版会拒绝自动修改；UFW 等工具重载后可用 `tbsx firewall check`，必要时 `tbsx firewall fix`。
 - **BBR**：`tbsx bbr auto` 只有在已加载的 `tcp_bbr` 模块报告版本 3 时才设置系统默认 TCP 为 `bbr`、默认队列为 `fq`；`tbsx bbr enable` 表示接受当前 BBR，不保证 v3；`tbsx bbr restore` 恢复原值。此项影响主机新 TCP 连接，不等于调整隧道 UDP 拥塞控制。
 - **配置与备份**：管理数据在 `/etc/tsubasa-x/`，限 root 读取；TOML 从线路记录生成，检测到外部修改时拒绝覆盖。备份包含节点密码，请妥善保管。删除或重置后旧密钥仍可能在历史备份中。
+
 </details>
 
-## 维护者
+## 🛠️ 维护者
 
 修改 `tbsx.py` 或 `build.py` 后执行：
 
