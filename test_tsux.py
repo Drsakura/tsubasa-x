@@ -21,7 +21,8 @@ class Tests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         folder = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.folder = folder
-        self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',
+        self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',OPENRC=False,
+            INIT_DIR=folder/'init.d', RUNLEVEL=folder/'default', LOG_DIR=folder/'logs',
             CORE=folder/'lib'/'301.01'/'core',UNIT=folder/'service',
             BBR_CONF=folder/'bbr.conf',FORWARD_LEASE=folder/'lease'))
         self.stack.enter_context(patch.object(t,'run',side_effect=AssertionError('unexpected command')))
@@ -35,6 +36,70 @@ class Tests(unittest.TestCase):
         self.assertTrue(t.parser().parse_args(['install','--accept-rc','--bbr']).bbr)
         self.assertRaises(t.Error,t.ident,'../x')
         self.assertRaises(t.Error,t.ident,'255')
+
+    def test_suggest_host_uses_local_only(self):
+        addrs = [{'addr_info':[{'local':'10.1.2.3'},{'local':'8.8.4.4'}]}]
+        with patch.object(t,'wan',return_value='eth0'), patch.object(t,'output',return_value=json.dumps(addrs)),patch('builtins.input',return_value=''):
+            self.assertEqual(t.ask_host(),'8.8.4.4')
+        with patch.object(t,'suggested_host',return_value=''),patch('builtins.input',side_effect=['','host:123','hk.example.org']):
+            self.assertEqual(t.ask_host(),'hk.example.org')
+
+    def test_default_line_label(self):
+        t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
+        with patch.object(t,'change') as change,patch('builtins.input',side_effect=['','15300']):
+            d=t.add(t.parser().parse_args(['add']))
+            self.assertEqual(d['name'],'线路-01')
+            change.assert_called_once_with(d)
+
+    def use_rc(self):
+        self.stack.enter_context(patch.object(t,'OPENRC',True))
+        t.INIT_DIR.mkdir()
+        t.RUNLEVEL.mkdir()
+
+    def test_rc_services(self):
+        self.use_rc()
+        d=line()
+        t.change(d,online=False,boot=False)
+        script=t.init_path('01').read_text()
+        self.assertTrue(script.startswith('#!/sbin/openrc-run\n'))
+        self.assertNotIn('systemctl',script)
+        self.assertNotIn(d['key'],script)
+        self.assertIn('supervise-daemon',script)
+        self.assertIn('_up 01',script)
+        self.assertIn('_down 01',script)
+        with patch.object(t,'run',return_value=subprocess.CompletedProcess([],0,'','')) as run:
+            t.system('enable','01')
+            run.assert_called_once_with('rc-update','add','tsubasa-x-01','default')
+            self.assertTrue(t.running('01'))
+            t.remove('01')
+            self.assertTrue(all(c.args[0] != 'systemctl' for c in run.call_args_list))
+        self.assertFalse(t.init_path('01').exists())
+
+    def test_rc_unknown_service_is_preserved(self):
+        self.use_rc()
+        file=t.init_path('01')
+        file.write_text('external')
+        self.assertRaises(t.Error,t.change,line())
+        self.assertEqual(file.read_text(),'external')
+        self.assertFalse(t.records())
+
+    def test_rc_failed_create_cleans_service(self):
+        self.use_rc()
+        with patch.object(t,'start',side_effect=t.Error('start failed')),patch.object(t,'system'):
+            self.assertRaisesRegex(t.Error,'已回滚',t.change,line())
+        self.assertFalse(t.init_path('01').exists())
+        self.assertFalse(t.records())
+
+    def test_rc_firewall_never_calls_systemd(self):
+        self.use_rc()
+        with patch.object(t.shutil,'which',return_value=None),patch.object(t,'output',return_value='') as calls:
+            t.firewall_check()
+            self.assertTrue(all(c.args[0]=='iptables' for c in calls.call_args_list))
+
+    def test_rc_no_systemd_at_install(self):
+        self.use_rc()
+        self.test_installer_idempotent()
+        self.assertFalse(t.UNIT.exists())
 
     def test_port_bounds(self):
         for v in ['0','80','1-2','65536','1300-1299','12000-12064','53:90','3000;']:
@@ -223,12 +288,14 @@ class Tests(unittest.TestCase):
     def test_installer_idempotent(self):
         args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
         def response(*args,**kwargs):
+            if t.OPENRC:
+                self.assertNotEqual(args[0],'systemctl')
             text=''
             if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
             if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'preflight'), patch.object(t.platform,'machine',return_value='x86_64'), patch.object(t.shutil,'which',return_value=None), patch.object(t,'download',return_value=b'fake') as download, patch.object(t,'run',side_effect=response):
-            t.install(args); t.persist(line()); t.install(args)
+            t.install(args); t.change(line(),online=False,boot=False); t.install(args)
             self.assertEqual(download.call_count,1)
             self.assertEqual(t.get(1),line())
             t.drop_files('01'); t.uninstall()

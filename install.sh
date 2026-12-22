@@ -1,30 +1,54 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Tsubasa-X | generated from build.py and tsux.py. No remote script loading.
-set -euo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
+fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
-if [[ ${1:-} == --help ]]; then
-    echo 'sudo bash install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
+if [ "${1:-}" = --help ]; then
+    echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
-[[ $(uname -s) == Linux && $EUID == 0 ]] || { echo '请在 Linux 测试 VPS 使用 sudo bash install.sh' >&2; exit 1; }
-[[ -d /run/systemd/system && -c /dev/net/tun ]] || { echo '需要 systemd 和 /dev/net/tun。' >&2; exit 1; }
-if [[ ! -t 0 && -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+[ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
+[ "$(id -u)" = 0 ] || fail '请先切换到 root（sudo -i 或 su -），再粘贴安装命令。'
+if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+if [ "$#" -eq 0 ]; then
+    [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
+    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+        echo '已安装，进入现有管理菜单（不会重装或升级）。'
+        exec /usr/local/bin/tsux
+    fi
+fi
+case "$(uname -m)" in x86_64|aarch64) ;; *) fail '仅支持 x86_64 或 aarch64。';; esac
+if [ -d /run/systemd/system ]; then
+    init=systemd
+elif [ -f /etc/alpine-release ] && [ -e /run/openrc/softlevel ] && [ -x /sbin/openrc-run ]; then
+    init=OpenRC
+else
+    fail '需要 systemd 或已启动 OpenRC 的 Alpine VPS；普通容器不支持。'
+fi
+echo "Tsubasa-X  ·  $init / $(uname -m)  ·  测试版"
+if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
+[ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
 missing=0
 for cmd in ss ip iptables sysctl; do command -v "$cmd" >/dev/null || missing=1; done
-if [[ ! -x /usr/bin/python3 || $missing == 1 || ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    echo '需要 python3、iproute2、iptables、procps 和 ca-certificates。'
-    command -v apt-get >/dev/null || { echo '请先手动安装依赖。'; exit 1; }
-    read -r -p '通过 apt 安装缺失的依赖？[y/N] ' answer || exit 1
-    [[ $answer == y || $answer == Y ]] || exit 1
-    apt-get update
-    apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
+ip -j -4 route show default >/dev/null 2>&1 || missing=1
+if [ ! -x /usr/bin/python3 ] || [ "$missing" = 1 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    printf '需要补齐 Python、网络工具和 CA 证书。使用系统包管理器安装？[Y/n] '
+    read -r answer || fail '未收到确认，请使用交互式终端。'
+    case "$answer" in ''|y|Y|yes|YES) ;; *) fail '已取消安装。';; esac
+    if [ "$init" = OpenRC ]; then
+        apk add --no-cache python3 iproute2 iptables ca-certificates || fail 'apk 安装失败，请检查 Alpine main 软件源和网络。'
+    else
+        command -v apt-get >/dev/null || fail '请手动安装 python3、iproute2、iptables、procps、ca-certificates。'
+        apt-get update
+        apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
+    fi
 fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
 work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
-trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' EXIT
+trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' 0
 cat > "$work/tsux.py" <<'TSUX_PY_END'
 #!/usr/bin/python3 -I
 # Tsubasa-X managed CLI
@@ -52,7 +76,7 @@ import time
 from urllib.parse import quote
 from urllib.request import urlopen
 
-VERSION = '0.1.0-rc.1'
+VERSION = '0.1.0-rc.2'
 CORE_VERSION = '301.01'
 HASHES = {
     'amd64': '274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e',
@@ -65,6 +89,10 @@ UNIT = Path('/etc/systemd/system/tsubasa-x@.service')
 CORE = LIB / CORE_VERSION / 'tsubasa-tun'
 BBR_CONF = Path('/etc/sysctl.d/99-tsubasa-x-bbr.conf')
 FORWARD_LEASE = Path('/run/tsubasa-x.forward')
+OPENRC = Path('/etc/alpine-release').exists() and not Path('/run/systemd/system').is_dir()
+INIT_DIR = Path('/etc/init.d')
+RUNLEVEL = Path('/etc/runlevels/default')
+LOG_DIR = Path('/var/log/tsubasa-x')
 MARK = '# Managed by Tsubasa-X'
 SERVICE = MARK + '''
 [Unit]
@@ -218,11 +246,87 @@ def network(i):
 
 
 def service(i):
+    if OPENRC:
+        return 'tsubasa-x-' + ident(i)
     return f'tsubasa-x@{ident(i)}.service'
 
 
 def interface(i):
     return 'tsux' + ident(i)
+
+
+def openrc_script(i):
+    i = ident(i)
+    return f'''#!/sbin/openrc-run
+{MARK}
+description="Tsubasa-X UDP instance {i}"
+supervisor=supervise-daemon
+command="{CORE}"
+command_args="-config {BASE}/{i}.toml"
+pidfile="/run/tsubasa-x-{i}.pid"
+respawn_delay=5
+respawn_max=3
+respawn_period=90
+retry="TERM/20/KILL/5"
+umask=0077
+output_log="{LOG_DIR}/{i}.log"
+error_log="$output_log"
+unset TSUBASA_PASSWORD
+
+depend() {{
+    # A VPS may already have connectivity via DHCP/cloud-init without ifupdown.
+    after net networking firewall iptables
+}}
+
+start_pre() {{
+    [ -c /dev/net/tun ] || modprobe tun || return 1
+    checkpath -d -m 0700 -o root:root "{LOG_DIR}" || return 1
+    checkpath -f -m 0600 -o root:root "$output_log" || return 1
+    {BIN} _up {i}
+}}
+
+start() {{
+    default_start && return 0
+    {BIN} _down {i}
+    return 1
+}}
+
+stop_post() {{
+    {BIN} _down {i}
+}}
+'''
+
+
+def init_path(i):
+    return INIT_DIR / service(i)
+
+
+def check_init(i):
+    f = init_path(i)
+    need(not f.is_symlink() and f.is_file() and f.read_text() == openrc_script(i),
+         f'OpenRC 服务 {f} 缺失或已被修改，拒绝覆盖')
+
+
+def state_of(i):
+    if not OPENRC:
+        return run('systemctl','is-active',service(i),allowed=(0,3,4)).stdout.strip()
+    check_init(i)
+    result = run('rc-service',service(i),'status',allowed=(0,3,4,8,16,32,64))
+    return {0:'active',3:'inactive',4:'stopping',8:'starting',16:'inactive',32:'failed',64:'failed'}[result.returncode]
+
+
+def main_pid(i):
+    if not OPENRC:
+        return output('systemctl','show','-p','MainPID','--value',service(i))
+    # supervise-daemon's PID file identifies the supervisor, not the UDP socket owner.
+    for p in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            args = p.read_bytes().split(b'\0')
+            if args[:3] == [os.fsencode(CORE),b'-config',os.fsencode(BASE / (i+'.toml'))]:
+                return p.parent.name
+        except OSError:
+            continue
+    return ''
 
 
 def server(d):
@@ -276,14 +380,24 @@ def link(d):
 
 
 def running(i):
-    return run('systemctl','is-active','--quiet',service(i),allowed=(0,3,4)).returncode == 0
+    return state_of(i) == 'active'
 
 
 def enabled(i):
+    if OPENRC:
+        return (RUNLEVEL / service(i)).is_symlink()
     return run('systemctl','is-enabled','--quiet',service(i),allowed=(0,1,3,4)).returncode == 0
 
 
 def system(action, i):
+    if OPENRC:
+        check_init(i)
+        if action in ('enable','disable'):
+            if enabled(i) != (action=='enable'):
+                run('rc-update','add' if action=='enable' else 'del',service(i),'default')
+        elif action != 'stop' or state_of(i) != 'inactive':
+            run('rc-service',service(i),action)
+        return
     run('systemctl',action,service(i))
 
 
@@ -370,21 +484,23 @@ def in_sync(d):
 def healthy(d):
     i = d['id']
     for _ in range(20):
-        pid = output('systemctl','show','-p','MainPID','--value',service(i))
+        pid = main_pid(i)
         if pid.isdigit() and int(pid) and running(i):
             sockets = occupied()
             if (Path('/sys/class/net') / interface(i)).exists() and all(
                     any(f'pid={pid},' in row for row in sockets.get(p, [])) for p in ports(d['ports'])):
                 return
         time.sleep(.35)
-    raise Error(f'网卡或 UDP 监听检查未通过，请查看 journalctl -u {service(i)} -n 40')
+    hint = f'tail -n 40 {LOG_DIR}/{i}.log' if OPENRC else f'journalctl -u {service(i)} -n 40'
+    raise Error(f'网卡或 UDP 监听检查未通过，请查看 {hint}')
 
 
 def start(d):
     i = d['id']
     in_sync(d)
     if not running(i):
-        run('systemctl','reset-failed',service(i),allowed=(0,1))
+        if not OPENRC:
+            run('systemctl','reset-failed',service(i),allowed=(0,1))
         try:
             system('start',i)
             healthy(d)
@@ -405,6 +521,9 @@ def stop(i):
 
 
 def drop_files(i):
+    if OPENRC:
+        check_init(i)
+        init_path(i).unlink()
     for ext in ('.toml','.json'):
         (BASE / (ident(i)+ext)).unlink(missing_ok=True)
 
@@ -428,6 +547,10 @@ def change(d, old=None, online=True, boot=True):
     bind_check(set(ports(d['ports'])) - existing)
     if old:
         stop(i)
+    elif OPENRC:
+        f = init_path(i)
+        need(not (f.exists() or f.is_symlink() or enabled(i)), '同名 OpenRC 服务已存在，拒绝接管')
+        atomic(f, openrc_script(i), 0o755)
     try:
         persist(d)
         if online:
@@ -478,12 +601,40 @@ def download(arch, local):
 
 
 def preflight():
-    need(Path('/run/systemd/system').is_dir(), '需要正在运行的 systemd')
+    if OPENRC:
+        need(Path('/run/openrc/softlevel').exists() and Path('/sbin/openrc-run').is_file(), '请使用运行 OpenRC 的 Alpine VPS')
+        tools = ('rc-service','rc-update','supervise-daemon','tail')
+    else:
+        need(Path('/run/systemd/system').is_dir(), '需要正在运行的 systemd 或 Alpine OpenRC')
+        tools = ('systemctl','journalctl')
     need(Path('/dev/net/tun').is_char_device(), '需要 /dev/net/tun，请先向 VPS 提供商开启 TUN')
-    missing = [tool for tool in ('systemctl','ip','ss','iptables','sysctl','journalctl') if not shutil.which(tool)]
-    need(not missing, '缺少命令：' + ', '.join(missing) + '；Debian/Ubuntu 请安装 iproute2 iptables procps systemd')
+    missing = [tool for tool in (*tools,'ip','ss','iptables','sysctl') if not shutil.which(tool)]
+    need(not missing, '缺少命令：' + ', '.join(missing) + '；请重新运行安装入口补齐依赖')
     firewall_check()
     wan()
+
+
+def suggested_host():
+    try:
+        rows = json.loads(output('ip','-j','-4','addr','show','dev',wan()))
+        for dev in rows:
+            for addr in dev.get('addr_info',[]):
+                ip = ipaddress.IPv4Address(addr['local'])
+                if ip.is_global and not ip.is_multicast:
+                    return str(ip)
+    except (Error,ValueError,OSError,KeyError):
+        pass
+    return ''
+
+
+def ask_host():
+    candidate = suggested_host()
+    hint = f' [回车使用 {candidate}]' if candidate else '（不带端口，NAT 机器请填映射后的公网地址）'
+    while True:
+        try:
+            return hostname(input('服务器公网 IPv4 或域名'+hint+'：').strip() or candidate)
+        except (ValueError,Error):
+            print('格式不对，请输入单个 IPv4 或域名，例如 hk.example.org。')
 
 
 def install(args):
@@ -492,27 +643,35 @@ def install(args):
     need(arch, '仅提供 Linux amd64 和 arm64')
     marker = BASE / 'installed.json'
     if marker.exists():
-        need(read_json(marker).get('version') == VERSION and CORE.exists() and BIN.exists() and UNIT.exists(), '已有其他版本或安装不完整，停止覆盖')
+        need(read_json(marker).get('version') == VERSION and CORE.exists() and BIN.exists() and (OPENRC or UNIT.exists()), '已有其他版本或安装不完整，停止覆盖')
         print('当前版本已安装，保留所有线路。运行 tsux 进入菜单。')
         return
-    need(not any(p.exists() or p.is_symlink() for p in (UNIT,BIN,LIB)), '目标路径已存在，拒绝覆盖。')
+    targets = (BIN,LIB) if OPENRC else (UNIT,BIN,LIB)
+    need(not any(p.exists() or p.is_symlink() for p in targets), '目标路径已存在，拒绝覆盖。')
     need(not shutil.which('tsux'), '系统已有同名 tsux 命令，停止安装')
-    units = run('systemctl','list-unit-files','--no-legend','--no-pager','tsubasa-x@*.service',allowed=(0,1))
-    need(not units.stdout.strip() and not units.stderr.strip(), '存在同名 systemd 服务或无法核实，停止安装')
+    if OPENRC:
+        need(not any(INIT_DIR.glob('tsubasa-x-*')), '存在同名 OpenRC 服务，停止安装')
+    else:
+        units = run('systemctl','list-unit-files','--no-legend','--no-pager','tsubasa-x@*.service',allowed=(0,1))
+        need(not units.stdout.strip() and not units.stderr.strip(), '存在同名 systemd 服务或无法核实，停止安装')
     need(not records() and not list(BASE.glob('*.toml')), '已有配置，拒绝接管')
-    binary = download(arch, args.archive)
-    host = hostname((args.host or input('服务器公网 IPv4 或域名（不带端口）：')).strip())
+    host = hostname(args.host.strip()) if args.host else ask_host()
+    args.host = host
     print('仅管理 Tsubasa-X 创建的线路，不接管原有服务。自动放行指定 UDP 端口，临时开启 IPv4 转发并为隧道添加 NAT。')
     print('仅供可信设备使用；各实例不是租户安全隔离。原有服务如使用独立防火墙，请先在测试机验证。')
     print('本版为待 Linux 实机验收的 RC，仅限有权使用的非商业环境。')
     if not args.accept_rc:
         need(confirm('确认在测试 VPS 安装候选版？'), '已取消')
+    binary = download(arch, args.archive)
     source = Path(__file__).read_bytes()
     created = []
     try:
         BIN.parent.mkdir(mode=0o755,exist_ok=True)
         CORE.parent.mkdir(parents=True, mode=0o700)
-        for p, data, mode in ((CORE,binary,0o755),(BIN,source,0o755),(UNIT,SERVICE,0o644)):
+        files = [(CORE,binary,0o755),(BIN,source,0o755)]
+        if not OPENRC:
+            files.append((UNIT,SERVICE,0o644))
+        for p, data, mode in files:
             atomic(p,data,mode)
             created.append(p)
             if p == CORE:
@@ -521,15 +680,17 @@ def install(args):
                 flags = set(re.findall(r'(?m)^\s+-(\S+)', help_text.stdout+'\n'+help_text.stderr))
                 required = {'mode','config','listen','tun','tun-addr','streams','gateway','fec','obfs','cc','password','max-rate','transport'}
                 need(required <= flags, '核心缺少参数：'+', '.join(sorted(required-flags)))
-        run('systemctl','daemon-reload')
-        write_json(marker, {'version':VERSION,'core':CORE_VERSION,'arch':arch,'host':host})
+        if not OPENRC:
+            run('systemctl','daemon-reload')
+        write_json(marker, {'version':VERSION,'core':CORE_VERSION,'arch':arch,'host':host,'init':'openrc' if OPENRC else 'systemd'})
     except (Exception, KeyboardInterrupt):
         for p in reversed(created):
             p.unlink(missing_ok=True)
         for folder in (CORE.parent,LIB):
             with contextlib.suppress(OSError):
                 folder.rmdir()
-        run('systemctl','daemon-reload')
+        if not OPENRC:
+            run('systemctl','daemon-reload')
         raise
     print('安装完成。以后输入 tsux 管理；本机规则不代替云安全组。')
     if args.bbr or (not args.install_only and not args.accept_rc and confirm('检测并仅在确认 BBRv3 时自动启用（系统级）？')):
@@ -538,10 +699,16 @@ def install(args):
         except Exception as e:
             print(f'网络优化未完成：{e}')
     if not args.install_only and (args.name or not args.accept_rc):
-        add(args)
+        print('创建第一条线路：备注和端口均可直接回车。')
+        try:
+            d = add(args)
+        except FAILURES as e:
+            raise Error(f'{e}。管理器已安装，输入 tsux 重新添加，无需重装。') from e
+        if not args.accept_rc and confirm('现在显示 yamabiko 配置（含密码，切勿公开）？'):
+            print(client(d))
 
 
-# Network rules are owned by a single systemd instance. Never flush a chain.
+# Network rules belong to the lifetime of one service. Never flush a chain.
 def wan():
     routes4 = json.loads(output('ip','-j','-4','route','show','default'))
     devs = {r.get('dev') for r in routes4}
@@ -553,7 +720,11 @@ def wan():
 
 def firewall_check():
     for unit in ('firewalld','nftables'):
-        if run('systemctl','is-active','--quiet',unit,allowed=(0,3,4)).returncode == 0:
+        if OPENRC:
+            active = (INIT_DIR / unit).exists() and run('rc-service',unit,'status',allowed=(0,3)).returncode == 0
+        else:
+            active = run('systemctl','is-active','--quiet',unit,allowed=(0,3,4)).returncode == 0
+        if active:
             raise Error(f'{unit} 正在管理规则，首版不覆盖该环境。不要为安装而关闭防火墙。')
     if shutil.which('nft'):
         rules = json.loads(output('nft','-j','list','ruleset'))['nftables']
@@ -781,13 +952,16 @@ def confirm(text):
 
 
 def add(args):
-    name = args.name or input('线路备注：').strip()
+    name = args.name or input('线路备注 [回车自动命名]：').strip()
     default = read_json(BASE / 'installed.json')['host']
     spec = args.port if args.port is not None else ('' if args.name else input('UDP 单端口或端口段 [回车随机分配 8 个]：').strip())
-    d = new_line(name, args.host or default, spec, args.rate, not args.no_fec)
+    d = new_line(name or '线路', args.host or default, spec, args.rate, not args.no_fec)
+    if not name:
+        d['name'] = '线路-'+d['id']
     change(d)
     print(f"✓ 线路 {d['id']} {d['name']} 已启动，请确认云安全组放行 UDP {d['ports']}。")
     print(f"导出完整配置：tsux config {d['id']}   分享链接：tsux link {d['id']}")
+    return d
 
 
 def edit(d):
@@ -810,7 +984,7 @@ def edit(d):
 def list_lines(as_json=False):
     rows = []
     for i,d in records().items():
-        state = run('systemctl','is-active',service(i),allowed=(0,3,4)).stdout.strip()
+        state = state_of(i)
         rows.append({**{k:v for k,v in d.items() if k!='key'}, 'state':state,'boot':enabled(i)})
     if as_json:
         print(json.dumps(rows,ensure_ascii=False))
@@ -826,10 +1000,13 @@ def list_lines(as_json=False):
 def uninstall():
     need(not records() and not list(BASE.glob('*.rules')), '请先备份并逐条删除线路，再卸载管理器')
     need(not (BASE/'bbr.json').exists(), '请先 tsux bbr restore')
-    need(UNIT.read_text()==SERVICE and BIN.read_bytes().startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI'), '文件有外部变化，停止卸载')
+    need((OPENRC or UNIT.read_text()==SERVICE) and BIN.read_bytes().startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI'), '文件有外部变化，停止卸载')
+    if OPENRC:
+        need(not any(INIT_DIR.glob('tsubasa-x-*')), '仍有 OpenRC 服务文件，请先核实')
     need(confirm('卸载 Tsubasa-X 与托管核心？备份目录仍保留。'), '已取消')
-    UNIT.unlink()
-    run('systemctl','daemon-reload')
+    if not OPENRC:
+        UNIT.unlink()
+        run('systemctl','daemon-reload')
     CORE.unlink()
     for folder in (CORE.parent,LIB):
         with contextlib.suppress(OSError):
@@ -910,7 +1087,8 @@ def dispatch(a):
     elif cmd == 'info':
         print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(i)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
     elif cmd == 'log':
-        subprocess.run(['journalctl','--no-pager','-u',service(i),'-n','60','-f'],check=True)
+        log_cmd = ['tail','-n','60','-f',str(LOG_DIR/(i+'.log'))] if OPENRC else ['journalctl','--no-pager','-u',service(i),'-n','60','-f']
+        subprocess.run(log_cmd,check=True)
 
 
 def parser():
@@ -947,7 +1125,7 @@ def parser():
 def execute(a):
     if a.cmd in ('_up','_down'):
         # The parent CLI may be waiting for systemctl; hooks must not take its lock.
-        need(os.getenv('INVOCATION_ID'), '内部命令仅供 systemd 调用')
+        need(os.getenv('RC_SVCNAME') == service(a.id) if OPENRC else os.getenv('INVOCATION_ID'), '内部命令仅供服务管理器调用')
         with lock('network',wait=True):
             return net_up(get(a.id)) if a.cmd=='_up' else net_down(a.id)
     if a.cmd == 'log':
@@ -1020,5 +1198,6 @@ if __name__ == '__main__':
         sys.exit('已取消。')
 TSUX_PY_END
 /usr/bin/python3 -I -B "$work/tsux.py" install "$@"
+if [ "$#" -eq 0 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
 }
 main "$@"

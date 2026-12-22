@@ -4,37 +4,62 @@ from pathlib import Path
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-HEADER = '''#!/usr/bin/env bash
+HEADER = '''#!/bin/sh
 # Tsubasa-X | generated from build.py and tsux.py. No remote script loading.
-set -euo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
+fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
-if [[ ${1:-} == --help ]]; then
-    echo 'sudo bash install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
+if [ "${1:-}" = --help ]; then
+    echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
-[[ $(uname -s) == Linux && $EUID == 0 ]] || { echo '请在 Linux 测试 VPS 使用 sudo bash install.sh' >&2; exit 1; }
-[[ -d /run/systemd/system && -c /dev/net/tun ]] || { echo '需要 systemd 和 /dev/net/tun。' >&2; exit 1; }
-if [[ ! -t 0 && -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+[ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
+[ "$(id -u)" = 0 ] || fail '请先切换到 root（sudo -i 或 su -），再粘贴安装命令。'
+if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+if [ "$#" -eq 0 ]; then
+    [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
+    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+        echo '已安装，进入现有管理菜单（不会重装或升级）。'
+        exec /usr/local/bin/tsux
+    fi
+fi
+case "$(uname -m)" in x86_64|aarch64) ;; *) fail '仅支持 x86_64 或 aarch64。';; esac
+if [ -d /run/systemd/system ]; then
+    init=systemd
+elif [ -f /etc/alpine-release ] && [ -e /run/openrc/softlevel ] && [ -x /sbin/openrc-run ]; then
+    init=OpenRC
+else
+    fail '需要 systemd 或已启动 OpenRC 的 Alpine VPS；普通容器不支持。'
+fi
+echo "Tsubasa-X  ·  $init / $(uname -m)  ·  测试版"
+if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
+[ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
 missing=0
 for cmd in ss ip iptables sysctl; do command -v "$cmd" >/dev/null || missing=1; done
-if [[ ! -x /usr/bin/python3 || $missing == 1 || ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    echo '需要 python3、iproute2、iptables、procps 和 ca-certificates。'
-    command -v apt-get >/dev/null || { echo '请先手动安装依赖。'; exit 1; }
-    read -r -p '通过 apt 安装缺失的依赖？[y/N] ' answer || exit 1
-    [[ $answer == y || $answer == Y ]] || exit 1
-    apt-get update
-    apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
+ip -j -4 route show default >/dev/null 2>&1 || missing=1
+if [ ! -x /usr/bin/python3 ] || [ "$missing" = 1 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    printf '需要补齐 Python、网络工具和 CA 证书。使用系统包管理器安装？[Y/n] '
+    read -r answer || fail '未收到确认，请使用交互式终端。'
+    case "$answer" in ''|y|Y|yes|YES) ;; *) fail '已取消安装。';; esac
+    if [ "$init" = OpenRC ]; then
+        apk add --no-cache python3 iproute2 iptables ca-certificates || fail 'apk 安装失败，请检查 Alpine main 软件源和网络。'
+    else
+        command -v apt-get >/dev/null || fail '请手动安装 python3、iproute2、iptables、procps、ca-certificates。'
+        apt-get update
+        apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
+    fi
 fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
 work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
-trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' EXIT
+trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' 0
 cat > "$work/tsux.py" <<'TSUX_PY_END'
 '''
 FOOTER = '''TSUX_PY_END
 /usr/bin/python3 -I -B "$work/tsux.py" install "$@"
+if [ "$#" -eq 0 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
 }
 main "$@"
 '''
