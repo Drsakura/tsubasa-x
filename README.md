@@ -9,19 +9,33 @@
 
 > [协议与服务端](https://github.com/AFK-in-RL/tsubasa) · [官方桌面客户端](https://github.com/AFK-in-RL/yamabiko) · [土拨鼠 X 项目](https://github.com/Drsakura/tsubasa-x)
 
-> **实机测试版，尚未完成公网验收。** 新装使用 Wire v2。请先准备 [yamabiko 310.29](https://github.com/AFK-in-RL/yamabiko/releases/tag/v310.29) 或其他明确支持 Wire v2 的客户端。300/301 客户端不能连接 310.29 服务端。建议使用测试 VPS，保留快照和独立控制台。
+> [!WARNING]
+> **破坏性更新：Wire v1 → Wire v2，部分第三方客户端可能无法使用。**
+>
+> 新装默认使用 Tsubasa **310.29**。原来的 300/301 系列客户端，以及仍使用 Wire v1 的第三方客户端，**无法连接** 310.29 服务端。重新导入节点也不能解决协议不兼容。
+>
+> 请先确认电脑和手机都支持 Wire v2，桌面端推荐 [官方 yamabiko 310.29](https://github.com/AFK-in-RL/yamabiko/releases/tag/v310.29)。如果仍有设备未适配，**请暂缓升级服务端核心**。仅更新 `tbsx` 管理脚本不会切换核心，也不会中断现有连接。[查看上游兼容性说明](https://github.com/AFK-in-RL/tsubasa/blob/v310.29/CHANGELOG.md#31029--2026-12-22)
+
+当前主分支是 **v0.2.0-beta.1 测试版**，尚未完成公网实机验收。建议使用测试 VPS，保留快照和独立控制台。
 
 ## 三步开始
 
 ### 1. 在 VPS 上安装
 
-把测试包解压后，将其中的 `install.sh` 和 `SHA256SUMS`、`tbsx.py` 一并上传到 VPS 的同一目录。使用 root 登录，进入这个目录：
+在测试 VPS 的 **root SSH 终端**粘贴以下命令。它会下载固定版本的安装脚本，校验 SHA-256 后再运行：
 
 ```sh
-sha256sum -c SHA256SUMS && sh install.sh
+(
+  file=$(mktemp) || exit 1
+  trap 'rm -f "$file"' EXIT
+  url=https://raw.githubusercontent.com/Drsakura/tsubasa-x/f19fe1e3b59f5a375434f3491f152a55a1bd368c/install.sh
+  if command -v curl >/dev/null; then curl -fsSL "$url" -o "$file"; else wget -O "$file" "$url"; fi &&
+  echo "6efb7a45c2da705e3eee6f162f644c6835ca9d5173c326b3448c95de8a1e4764  $file" | sha256sum -c - &&
+  sh "$file"
+)
 ```
 
-校验清单用于发现传输损坏，必须从可信来源取得。只有安装脚本时，请另外核对维护者提供的 SHA-256 后执行 `sh install.sh`。脚本会下载校验过的官方核心，不需要 pip。
+需要 `curl` 或 `wget`，以及 `sha256sum`。也可以先[查看安装脚本](https://github.com/Drsakura/tsubasa-x/blob/f19fe1e3b59f5a375434f3491f152a55a1bd368c/install.sh)。安装器会下载并校验官方核心，不需要 pip。
 
 按提示填写公网 IPv4 或域名、节点备注、UDP 端口或端口段。回车默认 **4 个连续 UDP 端口、客户端 4 路并发、下行不限速**。只有一枚可用端口也可以填单端口。最后在云厂商安全组放行实际分配的 UDP 端口。
 
