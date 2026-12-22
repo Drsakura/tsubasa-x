@@ -20,11 +20,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import unicodedata
 from urllib.parse import quote
 from urllib.request import urlopen
 
-VERSION = '0.1.0-rc.2'
+VERSION = '0.1.0-rc.3'
+RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 CORE_VERSION = '301.01'
 HASHES = {
     'amd64': '274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e',
@@ -82,6 +85,91 @@ class Error(Exception):
 def need(condition, message):
     if not condition:
         raise Error(message)
+
+
+def terminal():
+    return (sys.stdout.isatty() and sys.stdin.isatty() and os.getenv('TERM','dumb') not in ('','dumb')
+            and not os.getenv('TSUX_PLAIN'))
+
+
+def paint(s, code='1;36'):
+    if not terminal() or 'NO_COLOR' in os.environ:
+        return s
+    return f'\033[{code}m{s}\033[0m'
+
+
+def width():
+    return min(100, max(24, shutil.get_terminal_size().columns - 1))
+
+
+def cell(text, size):
+    """Fit unstyled Chinese or ASCII labels to terminal cells, not Python characters."""
+    used = 0
+    sizes = [2 if unicodedata.east_asian_width(c) in 'FW' else 1 for c in text]
+    if sum(sizes) > size:
+        for index, n in enumerate(sizes):
+            if used+n >= size:
+                return text[:index] + '~' + ' '*(size-used-1)
+            used += n
+    return text + ' '*(size-sum(sizes))
+
+
+def heading(title):
+    print('\n  '+paint(title)+'\n')
+
+
+@contextlib.contextmanager
+def working(label):
+    """Only animate real waits. Never run across input(), logs or machine output."""
+    if not terminal() or os.getenv('TSUX_NO_ANIMATION'):
+        yield
+        return
+    done = threading.Event()
+    def animate():
+        frame = 0
+        while not done.wait(.12):
+            glyph = ('|','/','-','\\')[frame % 4]
+            print('\r\033[2K  '+paint(glyph)+'  '+cell(label,width()-6).rstrip(),end='',flush=True)
+            frame += 1
+    worker = threading.Thread(target=animate,daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        done.set()
+        worker.join()
+        print('\r\033[2K',end='',flush=True)
+
+
+@contextlib.contextmanager
+def screen():
+    # Keep terminal history intact, including the preceding installation result.
+    active = terminal()
+    if active:
+        print('\033[?1049h',end='',flush=True)
+    try:
+        yield
+    finally:
+        if active:
+            print('\033[0m\033[?1049l',end='',flush=True)
+
+
+def redraw():
+    if terminal():
+        print('\033[H\033[2J',end='',flush=True)
+
+
+def confirm(text, *, default=False):
+    hint = 'Y/n · 回车默认 Y' if default else 'y/N · 回车默认 N'
+    while True:
+        value = input('  '+text+'  '+paint('['+hint+']','36')+' ').strip().lower()
+        if not value:
+            return default
+        if value in ('y','yes','是'):
+            return True
+        if value in ('n','no','否'):
+            return False
+        print('  请输入 Y 或 N，或回车使用默认值。')
 
 
 def run(*args, allowed=(0,), timeout=90):
@@ -543,9 +631,14 @@ def extract_core(blob, arch):
 def download(arch, local):
     filename = f'tsubasa-{CORE_VERSION}-linux-{arch}.tar.gz'
     url = f'https://github.com/AFK-in-RL/tsubasa/releases/download/v{CORE_VERSION}/{filename}'
-    print(f'固定版本：{filename}，正在校验…')
-    with (Path(local).open('rb') if local else urlopen(url,timeout=90)) as source:
-        return extract_core(source.read(64*1024**2), arch)
+    print(f'  固定版本   {filename}')
+    with working('读取安装包' if local else '下载官方核心'):
+        with (Path(local).open('rb') if local else urlopen(url,timeout=90)) as source:
+            blob = source.read(64*1024**2)
+    with working('核对 SHA-256 与处理器架构'):
+        binary = extract_core(blob, arch)
+    print(paint('  ✓ 校验通过','32'))
+    return binary
 
 
 def preflight():
@@ -580,13 +673,49 @@ def ask_host():
     hint = f' [回车使用 {candidate}]' if candidate else '（不带端口，NAT 机器请填映射后的公网地址）'
     while True:
         try:
-            return hostname(input('服务器公网 IPv4 或域名'+hint+'：').strip() or candidate)
+            return hostname(input('  服务器公网 IPv4 或域名'+hint+'：').strip() or candidate)
         except (ValueError,Error):
             print('格式不对，请输入单个 IPv4 或域名，例如 hk.example.org。')
 
 
+def update_ui():
+    marker = BASE / 'installed.json'
+    need(marker.is_file() and not marker.is_symlink() and BIN.is_file() and not BIN.is_symlink(),
+         '缺少受管理的安装记录或命令，不执行更新。')
+    meta = read_json(marker)
+    old = BIN.read_bytes()
+    new = Path(__file__).read_bytes()
+    need(meta.get('core') == CORE_VERSION and CORE.is_file(), '核心版本不符或核心文件缺失，已停止。')
+    if meta.get('version') == VERSION and new == old:
+        print('  已是当前版本，未修改。')
+        return
+    need(meta.get('version')=='0.1.0-rc.2' and hashlib.sha256(old).hexdigest()==RC2_SHA256,
+         '仅支持原版 RC.2。管理器版本不同或文件被修改，未覆盖。')
+    need(meta.get('init') == ('openrc' if OPENRC else 'systemd'), '服务管理方式发生变化，停止更新。')
+    heading('Tsubasa-X   /   更新终端菜单')
+    print(f'  {meta["version"]}  →  {VERSION}   ·   核心 {CORE_VERSION} 不变')
+    print('  仅更新 tsux 和版本记录，不改线路、不重启服务。\n')
+    need(confirm('备份旧版并更新管理器？',default=True), '已取消，旧版继续可用。')
+    with working('备份并校验管理器'):
+        folder = BASE/'backups'/'rc2-manager'
+        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+        atomic(folder/'tsux',old,0o700)
+        atomic(folder/'installed.json',marker.read_bytes())
+        try:
+            atomic(BIN,new,0o755)
+            need(output(BIN,'--version') == f'{VERSION} / core {CORE_VERSION}', '新版自检失败')
+            write_json(marker,{**meta,'version':VERSION})
+        except (Exception,KeyboardInterrupt):
+            atomic(BIN,old,0o755)
+            atomic(marker,(folder/'installed.json').read_bytes())
+            raise
+    print(paint('  ✓ 菜单已更新，线路未重启。','32'))
+
+
 def install(args):
-    preflight()
+    heading('01 / 03    检查服务器')
+    with working('检查网卡、服务和防火墙'):
+        preflight()
     arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
     need(arch, '仅提供 Linux amd64 和 arm64')
     marker = BASE / 'installed.json'
@@ -605,11 +734,12 @@ def install(args):
     need(not records() and not list(BASE.glob('*.toml')), '已有配置，拒绝接管')
     host = hostname(args.host.strip()) if args.host else ask_host()
     args.host = host
-    print('仅管理 Tsubasa-X 创建的线路，不接管原有服务。自动放行指定 UDP 端口，临时开启 IPv4 转发并为隧道添加 NAT。')
-    print('仅供可信设备使用；各实例不是租户安全隔离。原有服务如使用独立防火墙，请先在测试机验证。')
-    print('本版为待 Linux 实机验收的 RC，仅限有权使用的非商业环境。')
+    print('\n  仅管理新建线路，不接管其他服务。')
+    print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
+    print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
-        need(confirm('确认在测试 VPS 安装候选版？'), '已取消')
+        need(confirm('继续安装 Tsubasa-X 测试版？',default=True), '已取消')
+    heading('02 / 03    安装服务端')
     binary = download(arch, args.archive)
     source = Path(__file__).read_bytes()
     created = []
@@ -640,20 +770,25 @@ def install(args):
         if not OPENRC:
             run('systemctl','daemon-reload')
         raise
-    print('安装完成。以后输入 tsux 管理；本机规则不代替云安全组。')
-    if args.bbr or (not args.install_only and not args.accept_rc and confirm('检测并仅在确认 BBRv3 时自动启用（系统级）？')):
+    print(paint('  ✓ 安装完成','32')+'   管理命令：tsux')
+    if args.bbr or (not args.install_only and not args.accept_rc and confirm('检查 BBRv3 支持情况（只读）？',default=True)):
         try:
-            bbr('auto')
+            if args.bbr:
+                bbr('auto')
+            else:
+                check_bbr()
         except Exception as e:
             print(f'网络优化未完成：{e}')
     if not args.install_only and (args.name or not args.accept_rc):
-        print('创建第一条线路：备注和端口均可直接回车。')
+        heading('03 / 03    创建第一条线路')
         try:
             d = add(args)
         except FAILURES as e:
             raise Error(f'{e}。管理器已安装，输入 tsux 重新添加，无需重装。') from e
-        if not args.accept_rc and confirm('现在显示 yamabiko 配置（含密码，切勿公开）？'):
-            print(client(d))
+        if not args.accept_rc:
+            print('  密码已隐藏。请在安全终端选择菜单 7 查看完整配置。')
+            if terminal():
+                input('\n  按回车进入管理菜单 … ')
 
 
 # Network rules belong to the lifetime of one service. Never flush a chain.
@@ -801,6 +936,24 @@ def bbr_version():
     return '未知'
 
 
+def check_bbr():
+    # This path must not modprobe or change sysctls on Enter.
+    with working('检查 TCP 拥塞控制与 BBR 版本'):
+        current = output('sysctl','-n',TCP)
+        available = output('sysctl','-n','net.ipv4.tcp_available_congestion_control').split()
+        version = bbr_version()
+    print(f'\n  当前 TCP   {current}     BBR 模块版本   {version}')
+    if 'bbr' not in available or not re.fullmatch(r'3(?:\.\d+)*',version):
+        print('  未确认支持 BBRv3，保持原设置。此项不影响线路启动。')
+        print('  若接受系统自带的 BBR，可单独执行 tsux bbr enable。')
+    elif current == 'bbr':
+        print('  已在使用 BBRv3，无需更改。')
+    elif confirm('启用 BBRv3 + FQ？这会修改全机 TCP 和默认队列。'):
+        bbr('auto')
+    else:
+        print('  已跳过优化，未修改系统参数。')
+
+
 def set_sys(values):
     for key in (QUEUE,TCP):
         value = values[key]
@@ -895,20 +1048,18 @@ def restore(file):
     print('已恢复：', ', '.join(added))
 
 
-def confirm(text):
-    return input(text+' [y/N] ').strip().lower() in ('y','yes')
-
-
 def add(args):
-    name = args.name or input('线路备注 [回车自动命名]：').strip()
+    name = args.name or input('  线路备注   [回车自动命名]：').strip()
     default = read_json(BASE / 'installed.json')['host']
-    spec = args.port if args.port is not None else ('' if args.name else input('UDP 单端口或端口段 [回车随机分配 8 个]：').strip())
+    spec = args.port if args.port is not None else ('' if args.name else input('  UDP 端口   [回车分配连续 8 个]：').strip())
     d = new_line(name or '线路', args.host or default, spec, args.rate, not args.no_fec)
     if not name:
         d['name'] = '线路-'+d['id']
-    change(d)
-    print(f"✓ 线路 {d['id']} {d['name']} 已启动，请确认云安全组放行 UDP {d['ports']}。")
-    print(f"导出完整配置：tsux config {d['id']}   分享链接：tsux link {d['id']}")
+    with working('创建网卡、放行端口并检查监听'):
+        change(d)
+    print(paint(f"\n  ✓ 线路 {d['id']} 已启动",'32')+f"   {d['name']}")
+    print(f"  云安全组请放行 UDP {d['ports']}。")
+    print(f"  配置  tsux config {d['id']}     链接  tsux link {d['id']}\n")
     return d
 
 
@@ -923,26 +1074,87 @@ def edit(d):
     if fec:
         next_d['fec'] = fec == 'on'
     validate(next_d)
-    if next_d != d and confirm('保存更改？修改服务参数会重启正在运行的这条线路。'):
+    if next_d == d:
+        print('  未作更改。')
+        return
+    metadata_only = server(next_d) == server(d)
+    if confirm('保存备注或地址（不重启线路）？' if metadata_only else '保存服务参数？若此线路正在运行会重启。',default=metadata_only):
         backup()
-        change(next_d,d)
+        with working('保存并核对线路'):
+            change(next_d,d)
         print('已保存，请按需重新导出客户端配置。')
+    else:
+        print('  已取消，保留原配置。')
 
 
-def list_lines(as_json=False):
+STATE = {'active':('运行中','32'), 'inactive':('已停止','33'), 'failed':('异常','31'),
+         'starting':('启动中','36'), 'activating':('启动中','36'), 'stopping':('停止中','33'),
+         'deactivating':('停止中','33')}
+
+
+def line_rows():
     rows = []
     for i,d in records().items():
         state = state_of(i)
         rows.append({**{k:v for k,v in d.items() if k!='key'}, 'state':state,'boot':enabled(i)})
+    return rows
+
+
+def line_view(rows, w, page=0, limit=None):
+    full_list = limit is None
+    online = sum(r['state']=='active' for r in rows)
+    title = 'Tsubasa-X  '+VERSION
+    extra = f'核心 {CORE_VERSION}   /   运行中 {online} / {len(rows)}'
+    bar = paint('─'*(w-4),'36')
+    lines = ['  '+paint(cell(title,w-42),'1;36')+extra if w>=68 else '  '+paint(title),
+             '  '+bar]
+    if w<68:
+        lines.insert(1, '  '+(extra if w>=42 else f'运行中 {online} / {len(rows)}'))
+    if not rows:
+        return lines+['  暂无线。选 1 添加线路。']
+    if limit is None:
+        limit = len(rows)
+    wide = w >= 68
+    name_size = w - 53 if wide else w - 31
+    if wide:
+        labels = ['ID','线路备注','状态','UDP 端口','自启','FEC','限速(M)']
+        sizes = [4,name_size,9,14,6,5,8]
+        lines.append('  '+paint(''.join(cell(s,n) for s,n in zip(labels,sizes)).rstrip(),'1'))
+    for x in rows[page*limit:(page+1)*limit]:
+        state, color = STATE.get(x['state'],('未知','33'))
+        name = x['name']
+        if wide:
+            values = [x['id'],name,state,x['ports'],'开' if x['boot'] else '关','开' if x['fec'] else '关',str(x['mbps'] or '不限')]
+            parts = [cell(s,n) for s,n in zip(values,sizes)]
+            parts[2] = paint(parts[2],color)
+            lines.append('  '+''.join(parts).rstrip())
+        elif w >= 42:
+            lines.append(f"  {x['id']:<4}{cell(name,name_size)}  {paint(cell(state,8),color)}{x['ports']}")
+        else:
+            lines.extend(['  '+x['id']+'  '+cell(name,w-9).rstrip(),f"  {paint(state,color)}  {x['ports']}"])
+        if not wide and full_list:
+            lines.append(f"  自启 {'开' if x['boot'] else '关'}  FEC {'开' if x['fec'] else '关'}  限速 {x['mbps'] or '不限'}")
+    if len(rows)>limit:
+        lines.append(f'  {page+1}/{(len(rows)+limit-1)//limit}  [ 上页  ] 下页')
+    return lines
+
+
+def list_lines(as_json=False):
+    rows = line_rows()
     if as_json:
         print(json.dumps(rows,ensure_ascii=False))
-        return
-    print(f'\n  TSUBASA-X  {VERSION}   /   Core {CORE_VERSION}   /   {len(rows)} 条线路')
-    print('  ID   状态           UDP 端口      自启   FEC   限速(M)   备注')
-    for x in rows:
-        print(f"  {x['id']:<4} {x['state']:<14} {x['ports']:<13} {'ON' if x['boot'] else 'OFF':<6} {'ON' if x['fec'] else 'OFF':<5} {x['mbps'] or '-':<9} {x['name']}")
-    if not rows:
-        print('  暂无线。输入 tsux add 创建第一条线路。')
+    else:
+        print('\n'.join(line_view(rows,width())))
+
+
+def details(d):
+    i = d['id']
+    state,color = STATE.get(state_of(i),('未知','33'))
+    print(f"  {i}  {d['name']}    {paint(state,color)}\n")
+    for field,value in [('服务器',d['host']),('UDP 端口',d['ports']),('客户端 IP',str(network(i)[2])+'/24'),
+                        ('隧道网卡',interface(i)),('开机自启','开启' if enabled(i) else '关闭'),
+                        ('FEC 修复','开启' if d['fec'] else '关闭'),('下行限速',str(d['mbps'])+' Mbps' if d['mbps'] else '不限')]:
+        print('  '+cell(field,14)+value)
 
 
 def uninstall():
@@ -966,6 +1178,8 @@ def uninstall():
 
 def dispatch(a):
     cmd = a.cmd
+    if cmd == 'update-ui':
+        return update_ui()
     if cmd == 'install':
         return install(a)
     need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
@@ -977,6 +1191,8 @@ def dispatch(a):
         with lock('network',wait=True):
             return firewall(a.action)
     if cmd == 'bbr':
+        if getattr(a,'interactive',False) and a.action == 'auto':
+            return check_bbr()
         return bbr(a.action)
     if cmd == 'backup':
         return backup()
@@ -1010,11 +1226,13 @@ def dispatch(a):
         change({**d,'key':secrets.token_hex(32)},d)
         print('已重置，请重新导出完整配置。')
     elif cmd in ('stop','restart','start'):
-        if cmd != 'start':
-            stop(i)
-        if cmd != 'stop':
-            start(d)
-        print('操作完成',i)
+        action = {'start':'启动','stop':'停止','restart':'重启'}[cmd]
+        with working(f'正在{action}线路 {i}'):
+            if cmd != 'start':
+                stop(i)
+            if cmd != 'stop':
+                start(d)
+        print(paint(f'  ✓ 线路 {i} 已{action}','32'))
     elif cmd in ('enable','disable'):
         system(cmd,i)
         print('已更新开机自启，不改变当前运行状态。')
@@ -1033,6 +1251,8 @@ def dispatch(a):
             need(shutil.which('qrencode'), '请先安装 qrencode')
             subprocess.run(['qrencode','-t','ANSIUTF8'],input=link(d),text=True,check=True)
     elif cmd == 'info':
+        if getattr(a,'interactive',False):
+            return details(d)
         print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(i)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
     elif cmd == 'log':
         log_cmd = ['tail','-n','60','-f',str(LOG_DIR/(i+'.log'))] if OPENRC else ['journalctl','--no-pager','-u',service(i),'-n','60','-f']
@@ -1065,7 +1285,7 @@ def parser():
     sub.add_parser('firewall').add_argument('action',choices=['check','fix'],nargs='?',default='check')
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
-    for cmd in ('doctor','backup','uninstall'):
+    for cmd in ('doctor','backup','uninstall','update-ui'):
         sub.add_parser(cmd)
     return p
 
@@ -1085,40 +1305,156 @@ def execute(a):
 FAILURES = (Error, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError)
 
 
-def menu(p):
-    choices = {'1':'add','2':'info','3':'edit','4':'start','5':'stop','6':'restart','7':'config','8':'link','9':'qr',
-               '10':'log','11':'reset','12':'enable','13':'disable','14':'del','15':'doctor','16':'firewall fix',
-               '17':'bbr auto','18':'bbr restore','19':'backup','20':'restore','21':'uninstall'}
-    while True:
-        list_lines()
-        print('''
-  1 添加线路   2 详情       3 修改线路   4 启动       5 停止
-  6 重启       7 完整配置   8 分享链接   9 二维码    10 日志
- 11 重置密码  12 开机启动  13 取消自启  14 删除      15 诊断
- 16 修复规则  17 启用BBR3  18 撤销优化  19 备份      20 恢复
- 21 卸载       0 退出''')
-        pick = input('请选择 [回车刷新]：').strip()
-        if pick=='0':
-            return
-        if pick not in choices:
-            continue
-        args = choices[pick].split()
-        if 2 <= int(pick) <= 14:
-            args.append(input('线路 ID：').strip())
-        if pick == '20':
-            args.append(input('备份文件路径：').strip())
-        if pick in ('7','8','9') and not confirm('即将显示私密配置，确认当前终端安全？'):
-            continue
-        if pick in ('17','18') and not confirm('确认修改系统级 TCP 和默认队列设置？'):
-            continue
-        try:
-            execute(p.parse_args(args))
-            if pick == '21':
+ITEMS = {
+    '1':('添加线路','add'), '2':('线路详情','info'), '3':('修改线路','edit'),
+    '4':('启动线路','start'), '5':('停止线路','stop'), '6':('重启线路','restart'),
+    '7':('完整配置','config'), '8':('分享链接','link'), '9':('二维码','qr'),
+    '10':('实时日志','log'), '11':('重置密码','reset'), '12':('开启自启','enable'),
+    '13':('取消自启','disable'), '14':('删除线路','del'), '15':('系统诊断','doctor'),
+    '16':('修复规则','firewall fix'), '17':('检测 BBRv3','bbr auto'), '18':('撤销优化','bbr restore'),
+    '19':('备份线路','backup'), '20':('恢复线路','restore'), '21':('卸载工具','uninstall'),
+}
+GROUPS = [('线路管理',(1,2,3,4,5,6,14)), ('连接与自启',(7,8,9,10,12,13,11)), ('系统维护',(15,16,17,18,19,20,21))]
+
+
+def shortcuts(w,compact):
+    def entry(n):
+        number = paint(f'{n:>2}', '33' if n in (11,14,21) else '36')
+        return number+'  '+ITEMS[str(n)][0]
+    if compact:
+        cols = max(1,min(3,(w-2)//16))
+        items = [1,2,3,7,10,15]
+        return ['  '+'    '.join(entry(n) for n in items[j:j+cols]) for j in range(0,6,cols)] + ['  '+paint('m')+'   全部操作']
+    if w>=62:
+        stride = (w-2)//3
+        out = ['  '+''.join(paint(cell(group,stride),'1;36') for group,_ in GROUPS),'']
+        for j in range(7):
+            if j in (3,6):
+                out.append('')
+            line = '  '
+            for _,ids in GROUPS:
+                n=ids[j]
+                label=ITEMS[str(n)][0]
+                line += entry(n)+cell(label,stride-4)[len(label):]
+            out.append(line.rstrip())
+        return out
+    out = []
+    for group,ids in GROUPS:
+        out.append('  '+paint(group,'1'))
+        for j in range(0,len(ids),2 if w>=36 else 1):
+            line = '  '+entry(ids[j])
+            if w>=36 and j+1<len(ids):
+                label = ITEMS[str(ids[j])][0]
+                line += cell(label,w//2-5)[len(label):]+entry(ids[j+1])
+            out.append(line)
+        out.append('')
+    return out
+
+
+def dashboard(rows,w,h,page,expanded):
+    compact = (w<62 or h<21) and not expanded
+    actions = shortcuts(w,compact)
+    if expanded and (w<62 or h<21):
+        size = max(1,h-4)
+        pages = max(1,(len(actions)+size-1)//size)
+        page %= pages
+        part = actions[page*size:(page+1)*size]
+        if pages>1:
+            part.append(f'  {page+1}/{pages}  [ 上页  ] 下页')
+        return '\n'.join([*part,'  m  返回线路总览']),page
+    limit = max(1,(h-len(actions)-10)//(2 if w<42 else 1))
+    pages = max(1,(len(rows)+limit-1)//limit)
+    page %= pages
+    lines = line_view(rows,w,page,limit)
+    lines += ['',*actions,'','  '+paint('─'*(w-4),'36')]
+    return '\n'.join(lines),page
+
+
+def draw_dashboard(text,first):
+    # A short one-time reveal on interactive SSH terminals. No artificial progress.
+    redraw()
+    if not first or not terminal() or os.getenv('TSUX_NO_ANIMATION'):
+        print(text)
+        return
+    for line in text.splitlines():
+        print(line,flush=True)
+        time.sleep(.012)
+
+
+def menu_action(p, pick, rows):
+    title,cmd = ITEMS[pick]
+    args = cmd.split()
+    heading(f'{pick}  /  {title}')
+    if 2 <= int(pick) <= 14:
+        need(rows,'请先添加线路。')
+        if len(rows)==1:
+            selected=rows[0]
+        else:
+            for r in rows:
+                print(f"  {r['id']}   {r['name']}   {r['ports']}")
+            value = input('\n  线路 ID [回车返回]：').strip()
+            if not value:
                 return
-        except FAILURES as e:
-            print('操作未完成：',e)
-        except (KeyboardInterrupt,SystemExit):
-            print('已中断')
+            i=ident(value)
+            selected = next((r for r in rows if r['id']==i),None)
+            need(selected, '未找到此线路。')
+        args.append(selected['id'])
+        if pick!='2':
+            print(f"  {selected['id']}   {selected['name']}   UDP {selected['ports']}\n")
+    if pick == '20':
+        path = input('  备份路径 [回车返回]：').strip()
+        if not path:
+            return
+        args.append(path)
+    risky = {'7':'显示含密码的完整配置？','8':'显示含密码的分享链接？','9':'显示含密码的二维码？',
+             '18':'恢复原来的全机 TCP 和默认队列？', '5':'停止这条线路？当前连接将中断。',
+             '6':'重启这条线路？当前连接将短暂中断。','16':'修复缺失的防火墙规则？'}
+    if pick in risky and not confirm(risky[pick]):
+        print('  已取消，未执行操作。')
+        return
+    if pick=='10':
+        print('  按 Ctrl+C 停止查看日志，不会停止线路。\n')
+    a=p.parse_args(args)
+    a.interactive=True
+    execute(a)
+
+
+def menu(p):
+    page, expanded, first = 0,False,True
+    with screen():
+        while True:
+            with working('刷新线路状态'):
+                rows = line_rows()
+            text,page = dashboard(rows,width(),shutil.get_terminal_size().lines,page,expanded)
+            draw_dashboard(text,first)
+            first=False
+            prompt = '  [回车刷新 · 0 退出]  › ' if width()>=34 else '  [0 退出] › '
+            try:
+                pick = input('  '+paint('选择')+prompt).strip().lower()
+            except (KeyboardInterrupt,EOFError):
+                return
+            if pick=='0':
+                return
+            if not pick:
+                continue
+            if pick in ('[',']'):
+                page += 1 if pick==']' else -1
+                continue
+            if pick=='m':
+                expanded = not expanded
+                page = 0
+                continue
+            redraw()
+            try:
+                need(pick in ITEMS,'请输入菜单中的编号。')
+                menu_action(p,pick,rows)
+                if pick == '21':
+                    return
+            except FAILURES as e:
+                print(paint('  提示：','33'),e)
+            except (KeyboardInterrupt,SystemExit):
+                print('\n  已中断。')
+            input('\n  按回车返回菜单 … ')
 
 
 def main():

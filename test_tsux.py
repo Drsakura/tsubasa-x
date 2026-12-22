@@ -1,13 +1,17 @@
 """Offline regression tests. Never call the host's service manager or firewall."""
 import contextlib
 import io
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 import tsux as t
+from tsux import confirm as real_confirm
 
 
 def line(i='01', port='15300-15307'):
@@ -36,6 +40,98 @@ class Tests(unittest.TestCase):
         self.assertTrue(t.parser().parse_args(['install','--accept-rc','--bbr']).bbr)
         self.assertRaises(t.Error,t.ident,'../x')
         self.assertRaises(t.Error,t.ident,'255')
+
+    def test_enter_defaults_and_invalid_key(self):
+        with patch('builtins.input',side_effect=['oops','','','Y','否']) as read:
+            self.assertTrue(real_confirm('继续？',default=True))
+            self.assertIn('回车默认 Y',read.call_args.args[0])
+            self.assertFalse(real_confirm('删除？'))
+            self.assertIn('回车默认 N',read.call_args.args[0])
+            self.assertTrue(real_confirm('确认？'))
+            self.assertFalse(real_confirm('继续？',default=True))
+        self.assertIn('请输入 Y 或 N',self.printed.getvalue())
+
+    def test_terminal_sizes_and_paging(self):
+        rows=[{**line(f'{i:02d}'),'name':'新加坡-HK'*7,'state':'active','boot':True} for i in range(1,15)]
+        with patch.object(t,'terminal',return_value=True):
+            for w,h in [(39,22),(60,24),(68,24),(79,24),(99,32)]:
+                text,idx=t.dashboard(rows,w,h,0,False)
+                self.assertEqual(idx,0)
+                self.assertNotIn(line()['key'],text)
+                self.assertIn('下页',text)
+                self.assertIn('线路管理' if w>=62 else '全部操作',text)
+                self.assertLess(len(text.splitlines()),h)
+                stripped=re.sub(r'\x1b\[[0-9;]+m','',text)
+                for s in stripped.splitlines():
+                    self.assertLessEqual(sum(2 if t.unicodedata.east_asian_width(c) in 'WF' else 1 for c in s),w,(w,s))
+                self.assertNotEqual(t.dashboard(rows,w,h,-1,False)[1],0)
+            self.assertIn('检测 BBRv3',t.dashboard(rows,39,22,0,True)[0])
+
+    def test_netcatty_refresh_and_return(self):
+        rows=[{**line(),'state':'active','boot':True}]
+        with patch.object(t,'line_rows',return_value=rows),patch.object(t,'terminal',return_value=True),patch.object(t.time,'sleep') as delay,patch('builtins.input',side_effect=['','2','','0']),patch.object(t,'execute') as execute:
+            t.menu(t.parser())
+            self.assertEqual(execute.call_args.args[0].id,'01')
+            self.assertGreater(delay.call_count,0)
+        ui=self.printed.getvalue()
+        self.assertEqual(ui.count('\x1b[?1049h'),1)
+        self.assertEqual(ui.count('\x1b[?1049l'),1)
+        self.assertGreaterEqual(ui.count('\x1b[H\x1b[2J'),4)
+
+    def test_spinner_stops_and_plain_mode(self):
+        with patch.object(t,'terminal',return_value=True),patch.dict(os.environ,{'TSUX_NO_ANIMATION':''}):
+            with self.assertRaises(KeyboardInterrupt):
+                with t.working('正在启动'):
+                    t.time.sleep(.32)
+                    raise KeyboardInterrupt
+        output=self.printed.getvalue()
+        self.assertGreaterEqual(output.count('正在启动'),2)
+        self.assertTrue(output.endswith('\r\033[2K'))
+        with patch.dict(os.environ,{'TSUX_PLAIN':'1'}),patch.object(t.time,'sleep') as delay:
+            with t.screen(),t.working('不可见'):
+                t.draw_dashboard('纯文本',True)
+            delay.assert_not_called()
+            self.assertEqual(self.printed.getvalue()[len(output):],'纯文本\n')
+
+    def test_dangerous_actions_require_explicit_y(self):
+        with patch.object(t,'confirm',real_confirm),patch('builtins.input',return_value=''),patch.object(t,'execute') as execute:
+            for key in ('5','6','7','8','9','16','18'):
+                t.menu_action(t.parser(),key,[line()])
+            execute.assert_not_called()
+            t.persist(line()); t.write_json(t.BASE/'installed.json',{})
+            for cmd in ('del','reset'):
+                self.assertRaises(t.Error,t.dispatch,t.parser().parse_args([cmd,'01']))
+            self.assertEqual(t.get('01'),line())
+            self.assertNotIn(line()['key'],self.printed.getvalue())
+
+    def test_menu_17_only_reads_until_confirmed(self):
+        t.write_json(t.BASE/'installed.json',{})
+        with patch.object(t,'confirm',real_confirm),patch.object(t,'bbr') as setter,patch.object(t,'bbr_version',side_effect=['未知','3','3']),patch.object(t,'output',side_effect=['cubic','cubic bbr']*3),patch('builtins.input',side_effect=['','y']) as read:
+            args=t.parser().parse_args(['bbr','auto']); args.interactive=True
+            t.dispatch(args); read.assert_not_called()
+            t.dispatch(args); setter.assert_not_called()
+            t.dispatch(args); setter.assert_called_once_with('auto')
+        self.assertIn('保持原设置',self.printed.getvalue())
+
+    def test_rc2_update_keeps_line_and_core(self):
+        marker=t.BASE/'installed.json'
+        meta=dict(version='0.1.0-rc.2',core=t.CORE_VERSION,init='systemd',host='hk.example.org')
+        t.write_json(marker,meta); t.persist(line())
+        t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'official core')
+        t.BIN.write_bytes(b'old'); digest=hashlib.sha256(t.BIN.read_bytes()).hexdigest()
+        original={f:f.read_bytes() for f in [t.CORE,t.BASE/'01.toml',t.BASE/'01.json']}
+        self.assertRaises(t.Error,t.update_ui)
+        with patch.object(t,'RC2_SHA256',digest),patch.object(t,'output',return_value='not expected') as check:
+            self.assertRaises(t.Error,t.update_ui)
+            self.assertEqual(t.read_json(marker),meta)
+            self.assertEqual(t.BIN.read_bytes(),b'old')
+            check.return_value=f'{t.VERSION} / core {t.CORE_VERSION}'
+            t.update_ui(); t.update_ui()
+            self.assertEqual(check.call_count,2)
+            self.assertEqual(t.read_json(marker),{**meta,'version':t.VERSION})
+            self.assertEqual((t.BASE/'backups/rc2-manager/tsux').read_bytes(),b'old')
+            self.assertEqual(t.BIN.read_bytes(),Path(t.__file__).read_bytes())
+        self.assertTrue(all(p.read_bytes()==v for p,v in original.items()))
 
     def test_suggest_host_uses_local_only(self):
         addrs = [{'addr_info':[{'local':'10.1.2.3'},{'local':'8.8.4.4'}]}]

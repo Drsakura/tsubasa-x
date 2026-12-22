@@ -13,12 +13,18 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
+    echo 'sh install.sh --update-ui   从 RC.2 更新管理器，不动核心和线路。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
 [ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
 [ "$(id -u)" = 0 ] || fail '请先切换到 root（sudo -i 或 su -），再粘贴安装命令。'
 if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+if [ "${1:-}" = --update-ui ]; then
+    [ "$#" = 1 ] && [ -t 0 ] || fail '菜单更新只能在交互式终端单独执行。'
+    [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ] || fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
+    set -- update-ui
+else
 if [ "$#" -eq 0 ]; then
     [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
     if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
@@ -34,16 +40,23 @@ elif [ -f /etc/alpine-release ] && [ -e /run/openrc/softlevel ] && [ -x /sbin/op
 else
     fail '需要 systemd 或已启动 OpenRC 的 Alpine VPS；普通容器不支持。'
 fi
-echo "Tsubasa-X  ·  $init / $(uname -m)  ·  测试版"
+printf '\\n  Tsubasa-X    %s / %s    测试版\\n\\n' "$init" "$(uname -m)"
 if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
 [ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
 missing=0
 for cmd in ss ip iptables sysctl; do command -v "$cmd" >/dev/null || missing=1; done
 ip -j -4 route show default >/dev/null 2>&1 || missing=1
 if [ ! -x /usr/bin/python3 ] || [ "$missing" = 1 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-    printf '需要补齐 Python、网络工具和 CA 证书。使用系统包管理器安装？[Y/n] '
-    read -r answer || fail '未收到确认，请使用交互式终端。'
-    case "$answer" in ''|y|Y|yes|YES) ;; *) fail '已取消安装。';; esac
+    echo '  需要补齐 Python、网络工具和 CA 证书。'
+    while :; do
+        printf '  安装缺失依赖？ [Y/n · 回车默认 Y] '
+        read -r answer || fail '未收到确认，请使用交互式终端。'
+        case "$answer" in
+            ''|y|Y|yes|YES|是) break;;
+            n|N|no|NO|否) fail '已取消安装。';;
+            *) echo '  请输入 Y 或 N，或回车继续。';;
+        esac
+    done
     if [ "$init" = OpenRC ]; then
         apk add --no-cache python3 iproute2 iptables ca-certificates || fail 'apk 安装失败，请检查 Alpine main 软件源和网络。'
     else
@@ -52,14 +65,16 @@ if [ ! -x /usr/bin/python3 ] || [ "$missing" = 1 ] || [ ! -s /etc/ssl/certs/ca-c
         apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
     fi
 fi
+set -- install "$@"
+fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
 work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
 trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' 0
 cat > "$work/tsux.py" <<'TSUX_PY_END'
 '''
 FOOTER = '''TSUX_PY_END
-/usr/bin/python3 -I -B "$work/tsux.py" install "$@"
-if [ "$#" -eq 0 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
+/usr/bin/python3 -I -B "$work/tsux.py" "$@"
+if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
 # stdin now points at the terminal; never read the next keystrokes as shell code.
 exit 0
 }
