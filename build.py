@@ -12,9 +12,9 @@ umask 077
 fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
-    echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从旧版更新管理器（升级到 tbsx），不动核心和线路。'
-    echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
+    echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15303] [--paths 4] [--rate MBPS] [--install-only] [--archive PATH] [--accept-rc]'
+    echo 'sh install.sh --update-ui   只更新管理器，不动核心和节点。'
+    echo '新装使用 Wire v2，需兼容客户端。--accept-rc 表示同意安装测试版。'
     exit 0
 fi
 [ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
@@ -94,9 +94,16 @@ def build():
     (ROOT/'install.sh').write_bytes(data)
     (ROOT/'install.sh').chmod(0o755)
     print('install.sh SHA256:',hashlib.sha256(data).hexdigest())
-    with zipfile.ZipFile(ROOT/'tsubasa-x-rc.zip','w',zipfile.ZIP_DEFLATED) as bundle:
-        for name in ('install.sh','tbsx.py','build.py','test_tbsx.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
+    import re
+    version = re.search(r"^VERSION = '([0-9a-z.-]+)'$",source,re.M)[1]
+    archive = ROOT/f'tsubasa-x-{version}.zip'
+    with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as bundle:
+        for name in ('install.sh','tbsx.py','build.py','test_tbsx.py','test_devices.py','test_updates.py','test_menu.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
             bundle.write(ROOT/name, 'tsubasa-x/'+name)
+        bundle.writestr('tsubasa-x/SHA256SUMS', ''.join(
+            hashlib.sha256((ROOT/name).read_bytes()).hexdigest()+'  '+name+'\n'
+            for name in ('install.sh','tbsx.py')))
+    print(archive.name,'SHA256:',hashlib.sha256(archive.read_bytes()).hexdigest())
 
 
 if __name__ == '__main__':

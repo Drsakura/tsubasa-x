@@ -2,10 +2,12 @@
 # Tsubasa-X managed CLI
 """Single-host manager for operator-owned Tsubasa instances. Python >= 3.10."""
 import argparse
+import ast
 import contextlib
 import copy
 import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -23,21 +25,30 @@ import tempfile
 import threading
 import time
 import unicodedata
-from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = '0.1.0-rc.6'
+VERSION = '0.2.0-beta.1'
+RC6_SHA256 = '55925744919c653a5d1c2852486942c365c87c4df212a389b5bdb289bb57ba8e'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
 RC4_SHA256 = '19c1e1174a26a2ef122ffb85444c51f549f9a8c9af07d599a7fc6283316e4746'
 RC5_SHA256 = '72992ae1225dd688a18d50cb69206e0a4d44c4d41ad68ba8fe28675b00240b48'
 PROFILE = 'tun-v1'
 STANDARD_NET = ipaddress.ip_network('10.9.0.0/24')
-ONE_ONLY = '每台 VPS 只管理一个节点。请用菜单 3 修改现有节点；要增加节点，请在另一台 VPS 安装。'
-CORE_VERSION = '301.01'
+ONE_ONLY = '每台 VPS 只管理一个节点。修改请选「节点管理」，新增设备请选「设备管理与分享」。'
+OLD_CORE = '301.01'
+TARGET_CORE = '310.29'
+CORE_VERSION = TARGET_CORE
 HASHES = {
-    'amd64': '274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e',
-    'arm64': 'dd73f3ab2891d03f1506cc93346db0f5e918f7cbc4fe3a1a2921595fd4543ebe',
+    'amd64': '7bd024596e800c9a1292476147be5fe662db4aca8b234c4cdd506d35b8e0ab2a',
+    'arm64': 'f73a0b170941939e943415fb83654db49617ceead8d682b732bd1b6e63a89bc2',
+}
+BINARY_HASHES = {
+    OLD_CORE: {'amd64':'334953ff7eecc079fa5df82f57155c0329aef50e8c70fa0f731250b6e6d75056',
+               'arm64':'449184001796e03c32a7bae5d970b31cbd2ec95e9895d2dbc9f6a695cf38e786'},
+    TARGET_CORE: {'amd64':'e189dc486ed482d72dd5acfd5e75a399acdc6dcb429ea86c8bbe5d4e1f86457b',
+                  'arm64':'5f6f9bdda32e8e74469674ecf7a78b557c0a067c3553f8c8e5f511ec2278e6d2'},
 }
 BASE = Path('/etc/tsubasa-x')
 LIB = Path('/usr/local/lib/tsubasa-x')
@@ -260,7 +271,10 @@ def hostname(s):
 
 
 def validate(d):
-    need(isinstance(d, dict) and set(d)-{'profile'} == {'id','name','host','ports','key','mbps','fec'}, '线路记录格式不符')
+    need(isinstance(d, dict), '线路记录格式不符')
+    fields = {'id','name','host','ports','mbps','fec'}
+    fields.update({'devices','paths'} if 'devices' in d else {'key'})
+    need(set(d)-{'profile'} == fields, '线路记录格式不符')
     if 'profile' in d:
         need(d['profile'] == PROFILE and d['fec'] is True, '统一节点要求 tun-v1 配置并开启 FEC')
     need(ident(d['id']) == d['id'], 'ID 格式错误')
@@ -268,7 +282,20 @@ def validate(d):
     hostname(d['host'])
     need(port_text(ports(d['ports'])) == d['ports'], '端口格式错误')
     need(type(d['mbps']) is int and 0 <= d['mbps'] <= 100000, '限速为 0–100000 Mbps，0 不限速')
-    need(type(d['fec']) is bool and isinstance(d['key'], str) and re.fullmatch('[0-9a-f]{64}', d['key']), '线路密钥或 FEC 数据损坏')
+    need(type(d['fec']) is bool, 'FEC 数据损坏')
+    if 'devices' in d:
+        need(type(d['paths']) is int and 1 <= d['paths'] <= 16, '并发路径必须为 1–16')
+        items = d['devices']
+        need(isinstance(items,list) and 1 <= len(items) <= 64, '请保留 1–64 台设备')
+        for x in items:
+            need(isinstance(x,dict) and set(x)=={'id','name','ip','enabled','key'}, '设备记录格式不符')
+            need(ident(x['id']) == x['id'] and int(x['id']) <= 64 and type(x['enabled']) is bool, '设备编号或状态无效')
+            need(x['ip']==str(network(d)[int(x['id'])+1]), '设备地址与分配记录不符')
+            need(isinstance(x['name'],str) and re.fullmatch(r'[\w .()\-]{1,32}',x['name']) and x['name'].strip(), '设备备注限 1–32 个中英文、数字、空格、点、括号、短横线和下划线')
+        for key in ('id','name','key'):
+            need(len({x[key] for x in items})==len(items), '存在重复的设备编号、备注或密钥')
+    for x in d.get('devices',[d]):
+        need(isinstance(x['key'], str) and re.fullmatch('[0-9a-f]{64}', x['key']), '设备密钥损坏')
     return d
 
 
@@ -391,10 +418,59 @@ def main_pid(i):
     return ''
 
 
+def new_device(d, name, key=None):
+    used = {x['id'] for x in d.get('devices',[])}
+    need(len(used)<64, '设备数已达 64 台上限')
+    i = next(n for n in range(1,65) if ident(n) not in used)
+    return dict(id=ident(i),name=name.strip(),key=key or secrets.token_hex(32),
+                ip=str(network(d)[i+1]),enabled=True)
+
+
+def as_multi(d, paths=4):
+    result = dict(d,paths=paths)
+    result['devices'] = [new_device(d,'默认设备',result.pop('key'))]
+    return validate(result)
+
+
+def peer_path(i):
+    return BASE / (ident(i)+'.peers.toml')
+
+
+def socket_path(i):
+    return BASE / (ident(i)+'.sock')
+
+
+def peer_text(d):
+    # Stable section names keep counters and sessions on a display-only rename.
+    out = [MARK]
+    for x in validate(d)['devices']:
+        out.extend(['',f'[dev{x["id"]}]',f'password = "{x["key"]}"',f'ips = ["{x["ip"]}"]'])
+        if not x['enabled']:
+            out.append('refuse = "disabled"')
+    return '\n'.join(out)+'\n'
+
+
+def select_device(d, device=None):
+    if 'devices' not in d:
+        need(device is None, '当前节点为单设备模式，请先升级核心')
+        return {'key':d['key'],'ip':str(network(d)[2]),'enabled':True,'id':'01'}
+    items = d['devices']
+    if device is None:
+        need(len(items)==1, '请先用 tbsx device list 查看编号，再加 --device 编号')
+        return items[0]
+    match = next((x for x in items if x['id']==ident(device)),None)
+    need(match is not None, '设备不存在，请刷新设备列表')
+    return match
+
+
 def server(d):
     validate(d)
     addr = network(d)[1]
     rate = f'max-rate = "{d["mbps"]}M"\n' if d['mbps'] else ''
+    if 'devices' in d:
+        auth = f'multi = true\npeers = "{peer_path(d["id"]).as_posix()}"\ncontrol = "unix:{socket_path(d["id"]).as_posix()}"'
+    else:
+        auth = f'password = "{d["key"]}"'
     # Network hooks own NAT and forwarding; never let a second component undo them.
     return f'''{MARK}
 mode = "server"
@@ -402,7 +478,7 @@ transport = "udp"
 listen = "0.0.0.0:{d['ports']}"
 tun = "{interface(d['id'])}"
 tun-addr = "{addr}/24"
-password = "{d['key']}"
+{auth}
 gateway = false
 streams = true
 fec = {str(d['fec']).lower()}
@@ -415,16 +491,18 @@ def endpoint(d):
     return f"{d['host']}:{ports(d['ports']).start}"
 
 
-def client(d):
+def client(d, device=None):
     validate(d)
-    if d.get('profile') == PROFILE:
-        credentials = f'nodes = ["{link(d)}"]\nactive = "{node_name(d)}"'
+    x = select_device(d,device)
+    if d.get('profile') == PROFILE or 'devices' in d:
+        credentials = f'nodes = ["{link(d,device)}"]\nactive = "{node_name(d)}"'
     else:
         credentials = f'password = "{d["key"]}"\nexits = ["{d["name"]}={endpoint(d)}"]'
+    extra = f'paths = {d["paths"]}\n' if 'devices' in d else ''
     return f'''# yamabiko · {d['name']} · 私密配置，请勿公开
 {credentials}
-tun-addr = "{network(d)[2]}/24"
-control = "127.0.0.1:9301"
+tun-addr = "{x['ip']}/24"
+{extra}control = "{'unix:yamabiko.sock' if 'devices' in d else '127.0.0.1:9301'}"
 transport = "udp"
 
 [fec]
@@ -439,10 +517,12 @@ udp = false
 '''
 
 
-def link(d):
+def link(d, device=None):
     validate(d)
-    need(d.get('profile') == PROFILE, '旧网段不能直接混入新节点，请先执行 tbsx migrate，或用菜单 7 导出原配置。')
-    return f"tsubasa://{d['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(node_name(d), safe='')}"
+    need(d.get('profile') == PROFILE or 'devices' in d, '旧网段请先执行 tbsx migrate，或用 tbsx config 导出原配置。')
+    x = select_device(d,device)
+    need(x['enabled'], '该设备已停用，请先启用')
+    return f"tsubasa://{x['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(node_name(d), safe='')}"
 
 
 def running(i):
@@ -502,17 +582,17 @@ def auto_ports(lines):
         if s:
             low, _, high = s.partition('-')
             taken.update(range(int(low), int(high or low)+1))
-    choices = list(range(15000, 65529, 8))
+    choices = list(range(15000, 65533, 4))
     secrets.SystemRandom().shuffle(choices)
     for a in choices:
-        span = range(a, a+8)
+        span = range(a, a+4)
         if taken.isdisjoint(span):
             try:
                 bind_check(span)
                 return port_text(span)
             except Error:
                 continue
-    raise Error('未找到连续 8 个可用 UDP 端口，请手动指定')
+    raise Error('未找到连续 4 个可用 UDP 端口，请手动指定')
 
 
 def routes():
@@ -521,34 +601,42 @@ def routes():
             if x.get('dst') not in (None,'default','0.0.0.0/0')]
 
 
-def new_line(name, host, port='', rate=0):
+def new_line(name, host, port='', rate=0, paths=4):
     need(not records(), ONE_ONLY)
     check_standard_net()
     spec = port_text(ports(port)) if port else auto_ports({})
-    return validate(dict(id='01', name=name.strip() or 'Tsu-X', host=host, ports=spec,
-                         key=secrets.token_hex(32), mbps=rate, fec=True, profile=PROFILE))
+    d = validate(dict(id='01', name=name.strip() or 'Tsu-X', host=host, ports=spec,
+                      key=secrets.token_hex(32), mbps=rate, fec=True, profile=PROFILE))
+    return as_multi(d,paths) if CORE_VERSION==TARGET_CORE else d
 
 
 def persist(d):
     text = server(d)
+    if 'devices' in d:
+        atomic(peer_path(d['id']),peer_text(d))
     atomic(BASE / (d['id']+'.toml'), text)
     write_json(BASE / (d['id']+'.json'), d)
 
 
 def in_sync(d):
     file = BASE / (d['id']+'.toml')
-    need(file.is_file() and file.read_bytes() == server(d).encode(), '服务配置有外部修改，不自动覆盖；请先备份并核对')
+    need(not file.is_symlink() and file.is_file() and file.read_bytes() == server(d).encode(), '服务配置有外部修改，不自动覆盖；请先备份并核对')
+    if 'devices' in d:
+        f = peer_path(d['id'])
+        need(not f.is_symlink() and f.is_file() and f.read_bytes()==peer_text(d).encode(), '设备配置有外部修改，拒绝覆盖')
 
 
 def healthy(d):
     i = d['id']
-    for _ in range(20):
+    # The core reads each peer before opening the TUN; allow slow VPSes time to start.
+    for _ in range(20 + 3*len(d.get('devices',[]))):
         pid = main_pid(i)
         if pid.isdigit() and int(pid) and running(i):
             sockets = occupied()
             if (Path('/sys/class/net') / interface(i)).exists() and all(
                     any(f'pid={pid},' in row for row in sockets.get(p, [])) for p in ports(d['ports'])):
-                return
+                if 'devices' not in d or live_users(d) is not None:
+                    return
         time.sleep(.35)
     hint = f'tail -n 40 {LOG_DIR}/{i}.log' if OPENRC else f'journalctl -u {service(i)} -n 40'
     raise Error(f'网卡或 UDP 监听检查未通过，请查看 {hint}')
@@ -583,6 +671,10 @@ def drop_files(i):
     if OPENRC:
         check_init(i)
         init_path(i).unlink()
+    if socket_path(i).is_socket() and peer_path(i).is_file():
+        socket_path(i).unlink()
+    if peer_path(i).is_file() and peer_path(i).read_bytes().startswith((MARK+'\n').encode()):
+        peer_path(i).unlink()
     for ext in ('.toml','.json'):
         (BASE / (ident(i)+ext)).unlink(missing_ok=True)
 
@@ -593,8 +685,8 @@ def change(d, old=None, online=True, boot=True):
     lines = records()
     if old is None:
         need(not lines, ONE_ONLY)
-        need(d.get('profile') == PROFILE, '旧版单节点备份需先转换为统一配置')
-        check_standard_net()
+        need(d.get('profile') == PROFILE or 'devices' in d, '旧版单节点备份需先转换为统一配置')
+        need(not any(network(d).overlaps(net) for net in routes()),'隧道网段与本机路由重叠')
     elif old.get('profile') != d.get('profile'):
         need(len(lines)==1, ONE_ONLY)
         if d.get('profile') == PROFILE:
@@ -604,12 +696,13 @@ def change(d, old=None, online=True, boot=True):
     need(not any(x['name'] == d['name'] and k != i for k,x in lines.items()), '备注重复')
     if old:
         in_sync(old)
+        need(old.get('devices')==d.get('devices'), '设备变更请使用设备菜单')
         if server(d) == server(old):
             write_json(BASE / (i+'.json'), d)
             return
         online, boot = running(i), enabled(i)
     else:
-        need(not (BASE / (i+'.toml')).exists() and not (BASE / (i+'.rules')).exists(), '发现同名资源，请检查残留')
+        need(not any(f.exists() or f.is_symlink() for f in (BASE/(i+'.toml'),rules_path(i),peer_path(i),socket_path(i))), '发现同名资源，请检查残留')
     existing = set(ports(old['ports'])) if old and online else set()
     bind_check(set(ports(d['ports'])) - existing)
     if old:
@@ -650,7 +743,7 @@ def remove(i):
 
 def extract_core(blob, arch):
     need(hmac.compare_digest(hashlib.sha256(blob).hexdigest(), HASHES[arch]), '安装包 SHA256 不符，拒绝安装')
-    member = f'tsubasa-{CORE_VERSION}-linux-{arch}/tsubasa-tun'
+    member = f'tsubasa-{TARGET_CORE}-linux-{arch}/tsubasa-tun'
     with tarfile.open(fileobj=io.BytesIO(blob), mode='r:gz') as tf:
         m = tf.getmember(member)
         need(m.isfile() and 0 < m.size <= 100*1024**2, '核心包结构不符')
@@ -661,8 +754,8 @@ def extract_core(blob, arch):
 
 
 def download(arch, local):
-    filename = f'tsubasa-{CORE_VERSION}-linux-{arch}.tar.gz'
-    url = f'https://github.com/AFK-in-RL/tsubasa/releases/download/v{CORE_VERSION}/{filename}'
+    filename = f'tsubasa-{TARGET_CORE}-linux-{arch}.tar.gz'
+    url = f'https://github.com/AFK-in-RL/tsubasa/releases/download/v{TARGET_CORE}/{filename}'
     print(f'  固定版本   {filename}')
     with working('读取安装包' if local else '下载官方核心'):
         with (Path(local).open('rb') if local else urlopen(url,timeout=90)) as source:
@@ -724,24 +817,227 @@ def installed_command():
     return None
 
 
-def update_ui():
+def select_core(version):
+    # Service hooks are separate processes. Read the installed version, not the download target.
+    global CORE_VERSION, CORE, SERVICE
+    need(version in (OLD_CORE,TARGET_CORE), '未知核心版本，拒绝接管')
+    SERVICE = SERVICE.replace(f'/{CORE_VERSION}/tsubasa-tun',f'/{version}/tsubasa-tun')
+    CORE_VERSION = version
+    CORE = LIB / version / 'tsubasa-tun'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# Releases are queried only on demand. The dashboard cache is never an install source.
+_MANAGER_RELEASES = 'https://api.github.com/repos/Drsakura/tsubasa-x/releases?per_page=30'
+_CORE_RELEASE = 'https://api.github.com/repos/AFK-in-RL/tsubasa/releases/latest'
+_ASSET_ROOT = 'https://github.com/Drsakura/tsubasa-x/releases/download/'
+_UPDATE_ERRORS = (Error, OSError, http.client.HTTPException, ValueError, RecursionError)
+
+
+def _version_key(value, core=False):
+    if not isinstance(value, str):
+        return None
+    if core:
+        m = re.fullmatch(r'([1-9][0-9]{2,5})\.([0-9]{2,6})', value)
+        return tuple(map(int, m.groups())) if m else None
+    n = r'(0|[1-9][0-9]{0,6})'
+    m = re.fullmatch(n + r'\.' + n + r'\.' + n + r'(?:-(alpha|beta|rc)\.([1-9][0-9]{0,6}))?', value)
+    if m:
+        major, minor, patch, stage, build = m.groups()
+        return (int(major), int(minor), int(patch), ('alpha','beta','rc',None).index(stage), int(build or 0))
+    return None
+
+
+class _ReleaseRedirect(HTTPRedirectHandler):
+    # Only the pinned download endpoint may redirect, once, to GitHub's asset CDN.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        need(req.full_url.startswith(_ASSET_ROOT) and target.scheme == 'https'
+             and target.netloc in ('release-assets.githubusercontent.com','objects.githubusercontent.com')
+             and target.path.startswith('/github-production-release-asset-'), '发布下载重定向不可信，已停止。')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _release_fetch(url, limit):
+    req = Request(url, headers={'User-Agent':'Tsubasa-X/'+VERSION})
+    deadline = time.monotonic() + 15
+    with build_opener(_ReleaseRedirect()).open(req, timeout=8) as response:
+        need(response.status == 200, 'GitHub 响应异常。')
+        data = bytearray()
+        while True:
+            chunk = response.read1(min(65536, limit + 1 - len(data)))
+            need(time.monotonic() <= deadline, 'GitHub 请求超时。')
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+            need(len(data) <= limit, 'GitHub 响应过大。')
+
+
+def _manager_release():
+    releases = json.loads(_release_fetch(_MANAGER_RELEASES, 2*1024**2))
+    need(isinstance(releases, list), '无法解析脚本发布信息。')
+    candidates = []
+    for item in releases:
+        need(isinstance(item, dict) and isinstance(item.get('tag_name'), str)
+             and type(item.get('draft')) is bool, '脚本发布信息不完整。')
+        tag = item['tag_name']
+        if not item['draft'] and tag.startswith('v') and _version_key(tag[1:]):
+            candidates.append(item)
+    return max(candidates, key=lambda r: _version_key(r['tag_name'][1:]), default=None)
+
+
+def _version_line(label, current, latest, core=False):
+    key = _version_key(latest, core)
+    local = _version_key(current, core)
+    if latest == '':
+        hint = '暂无匹配发布'
+    elif key is None or local is None:
+        hint = '未检查或检查失败 · 主菜单选 4 → 1'
+    elif key > local:
+        hint = f'发现新版 {latest}' + ('（仅提示）' if core else ' · 主菜单选 4 → 2')
+    elif key == local:
+        hint = '与发布版一致'
+    else:
+        hint = f'已发布 {latest} · 本地较新'
+    return f'  {label}  {current}    {hint}'
+
+
+def version_lines():
+    cache = BASE/'updates.json'
+    values = {}
+    try:
+        if cache.is_file() and not cache.is_symlink() and 0 <= time.time()-cache.stat().st_mtime < 86400:
+            data = read_json(cache)
+            if isinstance(data, dict):
+                values = data
+    except _UPDATE_ERRORS:
+        pass
+    wire = '2' if CORE_VERSION==TARGET_CORE else '1'
+    lines = [_version_line('脚本', VERSION, values.get('manager')),
+             _version_line('核心', CORE_VERSION, values.get('core'), True)+' · Wire v'+wire]
+    if not values and not cache.exists():
+        lines = [f'脚本  {VERSION} · 选 4 → 1 查新',f'核心  {CORE_VERSION} · Wire v{wire}']
+    return lines
+
+
+def _show_manager_release(release):
+    latest = release['tag_name'][1:] if release else ''
+    print(_version_line('脚本', VERSION, latest))
+    if release:
+        print('  最新发布：'+release['tag_name'])
+        body = release.get('body')
+        if isinstance(body, str) and body.strip():
+            # Do not render terminal escapes, bidi controls or unbounded Markdown.
+            summary = ''.join(c if c.isprintable() else ' ' for c in body[:800])
+            print('  发布说明：'+' '.join(summary.split())[:320])
+    return latest
+
+
+def check_update():
+    values = {}
+    try:
+        with working('查询 Tsubasa-X 发布版本'):
+            release = _manager_release()
+        values['manager'] = _show_manager_release(release)
+    except _UPDATE_ERRORS:
+        print('  脚本版本检查失败，请稍后重试（网络、GitHub 限流或发布信息异常）。')
+    try:
+        with working('查询官方核心版本'):
+            core = json.loads(_release_fetch(_CORE_RELEASE, 512*1024))
+        tag = core.get('tag_name') if isinstance(core, dict) else None
+        need(isinstance(tag, str) and tag.startswith('v') and _version_key(tag[1:], True)
+             and core.get('draft') is False, '核心发布信息异常。')
+        values['core'] = tag[1:]
+        print(_version_line('核心', CORE_VERSION, tag[1:], True))
+    except _UPDATE_ERRORS:
+        print('  核心版本检查失败，请稍后重试。')
+    write_json(BASE/'updates.json', values)
+
+
+def _manager_source(release):
+    tag = release['tag_name']
+    url = _ASSET_ROOT + tag + '/tbsx.py'
+    assets = release.get('assets')
+    matches = [a for a in assets if isinstance(a, dict) and a.get('name') == 'tbsx.py'] if isinstance(assets, list) else []
+    need(len(matches) == 1, '发布中缺少唯一的 tbsx.py 附件，暂不支持在线更新。')
+    asset = matches[0]
+    digest = asset.get('digest')
+    need(asset.get('browser_download_url') == url and asset.get('state') == 'uploaded', '脚本附件地址或状态异常。')
+    need(isinstance(digest, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', digest), '发布缺少可信的 SHA-256 摘要。')
+    size = asset.get('size')
+    need(type(size) is int and 0 < size <= 1024**2, '脚本附件大小异常。')
+    data = _release_fetch(url, size)
+    need(len(data) == size and hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest[7:]), '脚本大小或 SHA-256 校验失败。')
+    need(data.startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI\n'), '不是受管理的 Tsubasa-X 脚本。')
+    need(manager_version(data)==tag[1:],'脚本版本与发布标签不符。')
+    return data
+
+
+def manager_version(data):
+    try:
+        tree = ast.parse(data.decode('utf-8'))
+    except (SyntaxError, UnicodeError, ValueError, RecursionError) as e:
+        raise Error('新版脚本格式错误或与本机 Python 不兼容。') from e
+    versions = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == 'VERSION' for target in node.targets)]
+    need(len(versions)==1 and isinstance(versions[0],ast.Constant) and _version_key(versions[0].value), '管理器缺少有效版本')
+    return versions[0].value
+
+
+def update_manager():
+    try:
+        with working('复查 Tsubasa-X 最新发布'):
+            release = _manager_release()
+        latest = _show_manager_release(release)
+        if not release:
+            return False
+        current = _version_key(VERSION)
+        need(current, '无法确认本地脚本版本，未更新。')
+        if _version_key(latest) <= current:
+            return False
+        if not confirm(f'下载并校验脚本 {latest}？不更新协议核心。'):
+            print('  已取消，未修改。')
+            return False
+        with working('下载并校验脚本'):
+            data = _manager_source(release)
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as e:
+        raise Error('无法读取 GitHub 发布或脚本附件，未更新。') from e
+    with tempfile.TemporaryDirectory(dir=BASE) as folder:
+        source = Path(folder)/'tbsx.py'
+        atomic(source, data)
+        return update_ui(source=source)
+
+
+def update_ui(source=None):
     marker = BASE / 'installed.json'
     need(marker.is_file() and not marker.is_symlink() and installed_command() is not None,
          '缺少受管理的安装记录或命令，不执行更新。')
     meta = read_json(marker)
     old_path = installed_command()
     old = old_path.read_bytes()
-    new = Path(__file__).read_bytes()
+    new = Path(source or __file__).read_bytes()
+    target = VERSION
+    if source is not None:
+        target = manager_version(new)
+        need(_version_key(target) and _version_key(target)>_version_key(VERSION), '拒绝降级管理器')
     need(meta.get('core') == CORE_VERSION and CORE.is_file(), '核心版本不符或核心文件缺失，已停止。')
     alias_ok = (LEGACY_BIN.is_file() and not LEGACY_BIN.is_symlink()
                 and LEGACY_BIN.read_bytes() == alias_script().encode())
-    if meta.get('version') == VERSION and new == old and old_path == BIN and alias_ok:
+    if meta.get('version') == target and new == old and old_path == BIN and alias_ok:
         print('  已是当前版本，未修改。')
         return
     expected = {'0.1.0-rc.2':RC2_SHA256,'0.1.0-rc.3':RC3_SHA256,
-                '0.1.0-rc.4':RC4_SHA256,'0.1.0-rc.5':RC5_SHA256}.get(meta.get('version'))
+                '0.1.0-rc.4':RC4_SHA256,'0.1.0-rc.5':RC5_SHA256,'0.1.0-rc.6':RC6_SHA256}.get(meta.get('version'))
+    if not expected:
+        need(_version_key(meta.get('version')) and _version_key(meta['version'])<_version_key(target), '版本不匹配，拒绝覆盖')
+        expected = meta.get('manager_sha256')
+    if old_path==BIN:
+        need(alias_ok, '服务钩子入口被修改，拒绝覆盖')
     need(expected and hmac.compare_digest(hashlib.sha256(old).hexdigest(), expected),
-         '仅支持原版 RC.2 / RC.3 / RC.4 / RC.5。管理器版本不同或文件被修改，未覆盖。')
+         '管理器版本不同或文件被修改，未覆盖。')
     lines = records()
     need(len(lines)<=1, '检测到多个旧实例。保留当前版本和所有线路；请先在旧管理器自行整理到单节点。')
     for d in lines.values():
@@ -750,11 +1046,11 @@ def update_ui():
             check_init(d['id'])
     need(meta.get('init') == ('openrc' if OPENRC else 'systemd'), '服务管理方式发生变化，停止更新。')
     heading('Tsubasa-X   /   更新单节点管理器')
-    print(f'  {meta["version"]}  →  {VERSION}   ·   核心 {CORE_VERSION} 不变')
+    print(f'  {meta["version"]}  →  {target}   ·   核心 {CORE_VERSION} 不变')
     print('  仅更新 tbsx 和版本记录，不改线路、不重启服务。\n')
     need(confirm('备份旧版并更新管理器？',default=True), '已取消，旧版继续可用。')
     with working('备份并校验管理器'):
-        folder = BASE/'backups'/('rc'+meta['version'][-1]+'-manager')
+        folder = BASE/'backups'/(meta['version'].replace('0.1.0-rc.','rc')+'-manager')
         folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         backup_name = 'tbsx' if old_path == BIN else 'tsux'
         atomic(folder/backup_name,old,0o700)
@@ -763,8 +1059,9 @@ def update_ui():
         try:
             atomic(BIN,new,0o755)
             atomic(LEGACY_BIN,alias_script(),0o755)
-            need(output(BIN,'--version') == f'{VERSION} / core {CORE_VERSION}', '新版自检失败')
-            write_json(marker,{**meta,'version':VERSION})
+            need(output(BIN,'--version') == f'{target} / core {CORE_VERSION}', '新版自检失败')
+            write_json(marker,{**meta,'version':target,'manager_sha256':digest(new),
+                               'previous_manager':folder.name,'previous_sha256':digest(old)})
         except (Exception,KeyboardInterrupt):
             if old_path == BIN:
                 atomic(BIN,old,0o755)
@@ -779,9 +1076,147 @@ def update_ui():
             raise
     print(paint('  ✓ 菜单已更新，线路未重启。','32'))
     if lines and next(iter(lines.values())).get('profile') == PROFILE:
-        print('  已使用统一网段，不必迁移。选 8 查看分享链接，选 1 查看导入步骤。')
+        print('  已使用统一网段，不必迁移。分享请选「设备管理与分享」。')
     elif lines:
-        print('  原网段不变。需要与其他 VPS 共用客户端时，选 1 迁移；会先备份并要求确认。')
+        print('  原网段不变。')
+    if CORE_VERSION==OLD_CORE:
+        print('  核心仍是 301.01，原客户端继续使用。准备好 Wire v2 客户端后再选 4 → 3。')
+    return True
+
+
+def rollback_ui():
+    marker = BASE/'installed.json'
+    meta = read_json(marker)
+    name = meta.get('previous_manager','')
+    need(re.fullmatch(r'[a-z0-9.\-]+-manager',name), '没有上一版管理器备份')
+    folder = BASE/'backups'/name
+    prev = read_json(folder/'installed.json')
+    need(prev['core']==CORE_VERSION, '请先回滚协议核心，不能让旧脚本管理新核心')
+    need((folder/'tbsx').is_file(), '仅支持回滚到使用 tbsx 命令的版本')
+    old,new = BIN.read_bytes(),(folder/'tbsx').read_bytes()
+    need(not BIN.is_symlink() and digest(old)==meta['manager_sha256'] and digest(new)==meta['previous_sha256'], '管理器或备份有变化')
+    if prev['version']=='0.1.0-rc.6':
+        need(all('devices' not in d for d in records().values()),'旧管理器不能管理多设备')
+    need(confirm(f"回滚管理脚本到 {prev['version']}？不更换核心。"),'已取消')
+    try:
+        atomic(BIN,new,0o755)
+        need(output(BIN,'--version')==f"{prev['version']} / core {CORE_VERSION}",'回滚版本自检失败')
+        # A newer core transition may have happened since the manager backup.
+        prev.pop('core_rollback',None)
+        if 'core_rollback' in meta:
+            prev['core_rollback'] = meta['core_rollback']
+        write_json(marker,prev)
+    except (Exception,KeyboardInterrupt):
+        atomic(BIN,old,0o755)
+        write_json(marker,meta)
+        raise
+    print('管理器已回滚，请重新执行 tbsx。')
+
+
+def verify_core(path, version):
+    wire = 2 if version==TARGET_CORE else 1
+    need(f'tsubasa-tun {version} (wire protocol {wire};' in output(path,'-version'), '核心版本或 Wire Protocol 不符')
+    help_text = run(path,'-h')
+    flags = set(re.findall(r'(?m)^\s+-(\S+)', help_text.stdout+'\n'+help_text.stderr))
+    required = {'mode','config','listen','tun','tun-addr','streams','gateway','fec','obfs','cc','password','max-rate','transport'}
+    if wire==2:
+        required.update(('peers','control','multi'))
+    need(required <= flags, '核心缺少参数：'+', '.join(sorted(required-flags)))
+
+
+def apply_core(meta, line):
+    select_core(meta['core'])
+    if OPENRC:
+        if line:
+            atomic(init_path(line['id']),openrc_script(line['id']),0o755)
+    else:
+        atomic(UNIT,SERVICE,0o644)
+        run('systemctl','daemon-reload')
+    if line:
+        persist(line)
+        if 'devices' not in line:
+            peer_path(line['id']).unlink(missing_ok=True)
+            if socket_path(line['id']).is_socket():
+                socket_path(line['id']).unlink()
+    write_json(BASE/'installed.json',meta)
+
+
+def record_fingerprint(d):
+    return digest(json.dumps(d,sort_keys=True,ensure_ascii=False).encode())
+
+
+def switch_core(rollback=False, archive=None):
+    meta = read_json(BASE/'installed.json')
+    lines = records()
+    need(len(lines)<=1,ONE_ONLY)
+    d = next(iter(lines.values()),None)
+    i = d['id'] if d else None
+    if not rollback and CORE_VERSION==TARGET_CORE:
+        print('已使用本版管理器核验过的核心 '+TARGET_CORE+'。')
+        return False
+    need(meta['version']==VERSION and meta['core']==CORE_VERSION and meta['init']==('openrc' if OPENRC else 'systemd'), '安装记录不匹配')
+    need(CORE.is_file() and not CORE.is_symlink() and not LEGACY_BIN.is_symlink() and LEGACY_BIN.read_bytes()==alias_script().encode(), '服务文件异常')
+    arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
+    need(arch and arch==meta['arch'],'服务器架构不符')
+    need(digest(CORE.read_bytes())==BINARY_HASHES[CORE_VERSION][arch],'运行核心已被修改，拒绝切换')
+    if not OPENRC:
+        need(not UNIT.is_symlink() and UNIT.read_text()==SERVICE,'systemd 服务已被修改，拒绝覆盖')
+    if d:
+        in_sync(d)
+        if OPENRC:
+            check_init(i)
+        need(state_of(i) in ('active','inactive'), '请先处理异常服务')
+    target = OLD_CORE if rollback else TARGET_CORE
+    path = LIB/target/'tsubasa-tun'
+    need(not path.is_symlink() and not path.parent.is_symlink(), '核心路径异常')
+    updated = {**meta,'core':target}
+    if rollback:
+        need(CORE_VERSION==TARGET_CORE and 'core_rollback' in meta,'没有旧核心回滚点')
+        saved = updated.pop('core_rollback')
+        need(saved==record_fingerprint(d),'迁移后设备或节点已更改，拒绝覆盖。请先备份并人工核对。')
+        line = None
+        if d:
+            line = {k:v for k,v in d.items() if k not in ('devices','paths')}
+            line['key'] = select_device(d)['key']
+            validate(line)
+        need(path.is_file() and digest(path.read_bytes())==BINARY_HASHES[target][arch],'原核心缺失或有变化')
+        need(confirm('回滚至 301.01？Wire v2 客户端将无法连接，需换回旧客户端。'),'已取消')
+    else:
+        need(not d or not any(f.exists() or f.is_symlink() for f in (peer_path(i),socket_path(i))), '发现非托管设备配置或控制接口')
+        line = as_multi(d) if d else None
+        print('  301.01 → 310.29（Wire v1 → v2）· 运行中的节点将中断。')
+        print('  所有 300/301 客户端将无法连接。请先准备 yamabiko 310.29，保留 SSH 或 VPS 控制台。')
+        print('  原密码和地址迁为默认设备。验证后再添加设备；有后续变更时禁止覆盖回滚。')
+        need(confirm('已准备兼容客户端，备份并升级核心？'),'已取消')
+        data = download(arch,archive)
+        path.parent.mkdir(mode=0o700,exist_ok=True)
+        if path.exists():
+            need(path.is_file() and path.read_bytes()==data,'已有其他核心文件，不覆盖')
+        else:
+            atomic(path,data,0o755)
+        updated['core_rollback'] = record_fingerprint(line)
+    verify_core(path,target)
+    online = bool(d and running(i))
+    backup()
+    try:
+        if d:
+            stop(i)
+        apply_core(updated,line)
+        if online:
+            start(line)
+    except (Exception,KeyboardInterrupt) as cause:
+        try:
+            if online and CORE_VERSION==target and read_json(BASE/'installed.json')['core']==target:
+                stop(i)
+            if CORE_VERSION!=meta['core']:
+                apply_core(meta,d)
+            if online:
+                start(d)
+        except Exception as failure:
+            raise Error(f'核心切换失败，回滚未完成：{failure}，请从控制台核查。') from cause
+        raise Error(f'核心切换失败，已恢复 {meta["core"]}：{cause}') from cause
+    print(f'已切换至 {target}，请重新运行 tbsx，并用对应版本客户端实测 TCP 与 UDP。')
+    return True
 
 
 def install(args):
@@ -809,7 +1244,7 @@ def install(args):
         check_standard_net()
     host = hostname(args.host.strip()) if args.host else ask_host()
     args.host = host
-    print('\n  每台 VPS 一个节点 · 统一客户端 10.9.0.2/24 · 不接管其他服务。')
+    print('\n  每台 VPS 一个节点 · 设备独立地址和密码 · Wire v2，需 yamabiko 310.29。')
     print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
     print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
@@ -828,14 +1263,10 @@ def install(args):
             atomic(p,data,mode)
             created.append(p)
             if p == CORE:
-                need(f'tsubasa-tun {CORE_VERSION} (wire protocol 1;' in output(CORE,'-version'), '核心版本或 Wire Protocol 不符')
-                help_text = run(CORE,'-h')
-                flags = set(re.findall(r'(?m)^\s+-(\S+)', help_text.stdout+'\n'+help_text.stderr))
-                required = {'mode','config','listen','tun','tun-addr','streams','gateway','fec','obfs','cc','password','max-rate','transport'}
-                need(required <= flags, '核心缺少参数：'+', '.join(sorted(required-flags)))
+                verify_core(CORE,TARGET_CORE)
         if not OPENRC:
             run('systemctl','daemon-reload')
-        write_json(marker, {'version':VERSION,'core':CORE_VERSION,'arch':arch,'host':host,'init':'openrc' if OPENRC else 'systemd'})
+        write_json(marker, {'version':VERSION,'core':CORE_VERSION,'manager_sha256':digest(source),'arch':arch,'host':host,'init':'openrc' if OPENRC else 'systemd'})
     except (Exception, KeyboardInterrupt):
         for p in reversed(created):
             p.unlink(missing_ok=True)
@@ -846,12 +1277,9 @@ def install(args):
             run('systemctl','daemon-reload')
         raise
     print(paint('  ✓ 安装完成','32')+'   管理命令：tbsx')
-    if args.bbr or (not args.install_only and not args.accept_rc and confirm('检查 BBRv3 支持情况（只读）？',default=True)):
+    if args.bbr:
         try:
-            if args.bbr:
-                bbr('auto')
-            else:
-                check_bbr()
+            bbr('auto')
         except Exception as e:
             print(f'网络优化未完成：{e}')
     if not args.install_only and (args.name or not args.accept_rc):
@@ -899,17 +1327,26 @@ def firewall_check():
         output('iptables','-w','5','-t',table,'-S',chain)
 
 
-def rule_specs(d, dev):
+def allowed_hosts(d):
+    if 'devices' not in d:
+        return [2]
+    return sorted(int(x['id'])+1 for x in d['devices'] if x['enabled'])
+
+
+def rule_specs(d, dev, hosts=None):
     i = d['id']
     iface = interface(i)
-    src = str(network(d)[2]) + '/32'
     tag = ['-m','comment','--comment','tsubasa-x:'+i]
-    return [
-        ('filter','FORWARD',['-i',iface,'-o',dev,'-s',src,*tag,'-j','ACCEPT']),
-        ('filter','FORWARD',['-i',dev,'-o',iface,'-d',src,'-m','conntrack','--ctstate','ESTABLISHED,RELATED',*tag,'-j','ACCEPT']),
-        ('nat','POSTROUTING',['-s',src,'-o',dev,*tag,'-j','MASQUERADE']),
-        ('filter','INPUT',['-i',dev,'-p','udp','--dport',d['ports'].replace('-',':'),*tag,'-j','ACCEPT']),
-    ]
+    result = []
+    for n in allowed_hosts(d) if hosts is None else hosts:
+        src = str(network(d)[n]) + '/32'
+        result.extend([
+            ('filter','FORWARD',['-i',iface,'-o',dev,'-s',src,*tag,'-j','ACCEPT']),
+            ('filter','FORWARD',['-i',dev,'-o',iface,'-d',src,'-m','conntrack','--ctstate','ESTABLISHED,RELATED',*tag,'-j','ACCEPT']),
+            ('nat','POSTROUTING',['-s',src,'-o',dev,*tag,'-j','MASQUERADE']),
+        ])
+    result.append(('filter','INPUT',['-i',dev,'-p','udp','--dport',d['ports'].replace('-',':'),*tag,'-j','ACCEPT']))
+    return result
 
 
 def ipt(spec, op):
@@ -931,7 +1368,10 @@ def load_rules(i):
     spec = dict(id=i,ports=port_text(ports(state['ports'])))
     if 'profile' in state:
         spec['profile'] = state['profile']
-    return rule_specs(spec,dev)
+    hosts = state.get('hosts',[2])
+    need(isinstance(hosts,list) and len(hosts)<=64 and all(type(n) is int and 2<=n<=65 for n in hosts)
+         and sorted(set(hosts))==hosts, '规则中的设备地址无效')
+    return rule_specs(spec,dev,hosts)
 
 
 def net_down(i):
@@ -971,7 +1411,7 @@ def net_up(d):
     net_down(i)
     specs = rule_specs(d,dev)
     need(not any(ipt(spec,'-C') for spec in specs), '检测到未登记的同名防火墙规则，拒绝接管')
-    state = {'dev':dev,'ports':d['ports']}
+    state = {'dev':dev,'ports':d['ports'],'hosts':allowed_hosts(d)}
     if 'profile' in d:
         state['profile'] = d['profile']
     write_json(rules_path(i), state)
@@ -997,8 +1437,8 @@ def firewall(action):
             continue
         need(rules_path(i).exists(), f'{i} 无防火墙记录，请重启线路')
         specs = load_rules(i)
+        need(specs == rule_specs(get(i),wan()), '设备、出口或端口已变化，请重启线路')
         if action == 'fix':
-            need(specs == rule_specs(get(i),wan()), '出口或端口已变化，请重启线路')
             for spec in specs:
                 if not ipt(spec,'-C'):
                     ipt(spec,'-I')
@@ -1007,6 +1447,177 @@ def firewall(action):
         if not ok:
             missing.append(i)
     need(not missing, '请检查线路规则：'+', '.join(missing))
+
+
+def control(d, reload=False):
+    # The core listens in the root-only configuration directory, never on a public port.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(90 if reload else 1)
+        sock.connect(str(socket_path(d['id'])))
+        path = 'POST /v1/reload' if reload else 'GET /v1/users'
+        sock.sendall((path+' HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n').encode())
+        try:
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                need(response.status==200, f'核心拒绝请求（HTTP {response.status}），请检查本地服务日志')
+                body = json.loads(response.read(65536))
+        except (http.client.HTTPException,ValueError) as e:
+            raise Error('核心控制接口响应无效') from e
+    if reload:
+        need(isinstance(body,dict) and all(isinstance(body.get(k),list) for k in ('added','changed','removed')), '热更新结果无效')
+    return body
+
+
+def live_users(d):
+    try:
+        rows = control(d)
+        if not isinstance(rows,list) or len(rows)!=len(d['devices']):
+            return None
+        by_name = {r['name']:r for r in rows}
+        if set(by_name)!={'dev'+x['id'] for x in d['devices']}:
+            return None
+        for r in rows:
+            if not all(type(r[k]) is int and r[k]>=0 for k in ('sessions','bytes_from_client','bytes_to_client')):
+                return None
+        return by_name
+    except (Error,OSError,KeyError,TypeError,AttributeError):
+        return None
+
+
+def display_bytes(n):
+    for unit in ('B','KiB','MiB','GiB','TiB','PiB'):
+        if n<1024 or unit=='PiB':
+            return f'{n:.1f}{unit}' if unit!='B' else f'{n}B'
+        n /= 1024
+
+
+def usage_summary(d):
+    stats = live_users(d)
+    if stats is None:
+        return f"设备 {len(d['devices'])}/64 · 暂无实时统计"
+    online = sum(r['sessions']>0 for r in stats.values())
+    up,down = (display_bytes(sum(r[k] for r in stats.values())) for k in ('bytes_from_client','bytes_to_client'))
+    return f'在线 {online}/{len(stats)} · 本次运行 ↑ {up} ↓ {down}'
+
+
+def device_lines(d):
+    stats = live_users(d)
+    w = width()
+    lines = ['  ID  状态  备注' if not stats else '  设备 · 本次运行流量']
+    for x in d['devices']:
+        r = (stats or {}).get('dev'+x['id'])
+        status = '停用' if not x['enabled'] else '未知' if r is None else '在线' if r['sessions'] else '离线'
+        text = f"  {x['id']}  {status}  " + cell(x['name'], min(24,w-12))
+        if r:
+            traffic = f"↑ {display_bytes(r['bytes_from_client'])}  ↓ {display_bytes(r['bytes_to_client'])}"
+            text += ('\n  ' if w<64 else '  ')+traffic
+        lines.extend(text.rstrip().splitlines())
+    return lines
+
+
+def save_devices(old, new):
+    validate(new)
+    i = old['id']
+    need(get(i)==old, '设备列表有变化，请刷新后重试')
+    in_sync(old)
+    record = BASE/(i+'.json')
+    if peer_text(old)==peer_text(new):
+        write_json(record,new)
+        return
+    state = state_of(i)
+    need(state in ('active','inactive','failed'), '服务正在切换，请稍后重试')
+    online = state=='active'
+    changed, reloading = [],False
+    journal = rules_path(i)
+    with lock('network',wait=True):
+        need(state_of(i)==state and journal.exists()==online, '服务或网络记录有变化，请先检查节点')
+        if online:
+            saved = read_json(journal)
+            dev = wan()
+            before,after = rule_specs(old,dev),rule_specs(new,dev)
+            need(load_rules(i)==before and live_users(old) is not None, '设备、网络规则或控制接口异常，请先诊断')
+            add = [r for r in after if r not in before]
+            remove = [r for r in before if r not in after]
+            need(not any(ipt(r,'-C') for r in add) and all(ipt(r,'-C') for r in remove), '当前防火墙与设备记录不符')
+        try:
+            if online and add:
+                # Journal additions before the first insert, so stop can clean up on interruption.
+                write_json(journal,{**saved,'hosts':sorted(set(allowed_hosts(old)+allowed_hosts(new)))})
+                for r in add:
+                    changed.append((r,False))
+                    ipt(r,'-I')
+                    need(ipt(r,'-C'),'新增设备规则校验失败')
+            atomic(peer_path(i),peer_text(new))
+            if online:
+                reloading = True
+                control(new,reload=True)
+                need(live_users(new) is not None, '设备热更新后校验失败')
+                for r in remove:
+                    changed.append((r,True))
+                    ipt(r,'-D')
+                    need(not ipt(r,'-C'),'设备规则移除失败')
+                if remove:
+                    write_json(journal,{**saved,'hosts':allowed_hosts(new)})
+            write_json(record,new)
+        except (Exception,KeyboardInterrupt) as cause:
+            try:
+                atomic(peer_path(i),peer_text(old))
+                write_json(record,old)
+                if online:
+                    for r,wanted in reversed(changed):
+                        if ipt(r,'-C')!=wanted:
+                            ipt(r,'-I' if wanted else '-D')
+                        need(ipt(r,'-C')==wanted,'网络规则还原失败')
+                    write_json(journal,saved)
+                    if reloading:
+                        control(old,reload=True)
+                        need(live_users(old) is not None,'原设备列表未生效')
+            except Exception as failure:
+                raise Error(f'设备变更失败，回滚未确认：{failure}。请检查日志并重启节点。') from cause
+            raise Error(f'设备变更失败，已恢复原配置：{cause}') from cause
+
+
+def device_action(a):
+    lines = records()
+    need(len(lines)==1, '请先创建节点')
+    old = next(iter(lines.values()))
+    need('devices' in old, '该节点仍为单设备模式；请先准备兼容客户端并升级协议核心')
+    if a.action=='list':
+        print('\n'.join(device_lines(old)))
+        return
+    d = copy.deepcopy(old)
+    items = d['devices']
+    if a.action=='add':
+        x = new_device(d, a.name or input('  新设备备注：'))
+        items.append(x)
+    else:
+        x = select_device(d,a.device)
+        if a.action=='rename':
+            x['name'] = (a.name or input('  新设备备注：')).strip()
+        elif a.action=='del':
+            need(len(items)>1, '至少保留一台设备，可选择停用')
+            need(confirm(f"删除设备「{x['name']}」并断开其连接？"),'已取消')
+            items.remove(x)
+        elif a.action=='reset':
+            need(confirm(f"重置「{x['name']}」密码？旧配置将失效。"),'已取消')
+            x['key'] = secrets.token_hex(32)
+        else:
+            if a.action=='disable':
+                need(confirm(f"停用设备「{x['name']}」并断开其连接？"),'已取消')
+            x['enabled'] = a.action=='enable'
+    validate(d)
+    if d==old:
+        print('无需更改。')
+        return
+    if a.action in ('del','reset'):
+        backup()
+    with working('更新设备'):
+        save_devices(old,d)
+    print(f"  已更新设备 {x['id']}  {x['name']}，未重启节点。")
+    if a.action in ('add','reset') and x['enabled']:
+        print(f"  设备地址 {x['ip']}/24 · 请使用 tbsx config --device {x['id']} 获取专属配置。")
+        if getattr(a,'interactive',False):
+            quick_export(d,x['id'])
 
 
 TCP = 'net.ipv4.tcp_congestion_control'
@@ -1110,11 +1721,12 @@ def restore(file):
     pending = []
     for item in data['items']:
         d = validate(item['line'])
+        need(('devices' in d)==(CORE_VERSION==TARGET_CORE), '备份的设备模式与运行核心不匹配')
         need(type(item['online']) is bool and type(item['boot']) is bool, '备份状态无效')
         if lines.get(d['id']) == d:
             continue
         need(not lines, ONE_ONLY)
-        if 'profile' not in d:
+        if 'profile' not in d and 'devices' not in d:
             print('  旧版备份将按统一地址 10.9.0.2/24、FEC 开启恢复。原客户端配置需要更新。')
             d = {**d, 'profile':PROFILE, 'fec':True}
             item = {**item, 'line':d}
@@ -1140,6 +1752,7 @@ def migrate(rollback=False):
     lines = records()
     need(len(lines)==1,'仅支持已有一条线路的 VPS。')
     old = next(iter(lines.values()))
+    need('devices' not in old,'多设备节点不支持旧网段迁移命令')
     in_sync(old)
     path = BASE/'migration.json'
     if rollback:
@@ -1151,7 +1764,7 @@ def migrate(rollback=False):
         need(not any(network(target).overlaps(net) for net in routes()), '原网段已被占用，无法还原')
     else:
         if old.get('profile') == PROFILE:
-            print('  已是统一节点。首次配置选 7，追加到现有节点列表选 8。')
+            print('  已是统一节点。请进入「设备管理与分享」。')
             return
         check_standard_net()
         target = {**old, 'profile':PROFILE, 'fec':True}
@@ -1166,7 +1779,7 @@ def migrate(rollback=False):
         path.unlink()
         print('  已恢复原网段，请使用原客户端配置。')
     else:
-        print('  迁移完成。追加节点选 8，首次配置选 7。回退：tbsx migrate --rollback')
+        print('  迁移完成。请进入「设备管理与分享」。回退：tbsx migrate --rollback')
         return target
 
 
@@ -1174,13 +1787,23 @@ def add(args):
     need(not records(), ONE_ONLY)
     name = args.name or input('  节点备注   [回车自动命名]：').strip()
     default = read_json(BASE / 'installed.json')['host']
-    spec = args.port if args.port is not None else ('' if args.name else input('  UDP 端口   [回车分配连续 8 个]：').strip())
-    d = new_line(name, args.host or default, spec, args.rate)
+    spec = args.port if args.port is not None else ('' if args.name else input('  UDP 端口或端口段 [回车自动分配连续 4 个]：').strip())
+    paths = args.paths
+    rate = args.rate
+    if not args.name:
+        if paths is None and CORE_VERSION==TARGET_CORE:
+            paths = int(input('  客户端并发路径 1–16 [回车 4]：').strip() or '4')
+        if rate is None:
+            rate = int(input('  共享 Streams 下行上限 Mbps [回车不限]：').strip() or '0')
+    need(paths is None or CORE_VERSION==TARGET_CORE,'旧核心管理模式暂不支持设置并发路径')
+    d = new_line(name, args.host or default, spec, rate or 0, 4 if paths is None else paths)
     with working('创建网卡、放行端口并检查监听'):
         change(d)
     print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
-    print('  追加节点：tbsx link    首次配置：tbsx config')
+    print('  首次使用：tbsx config    已有匹配网卡配置：tbsx link')
+    if 'devices' in d:
+        print('  默认设备 01 已创建。其他设备请单独添加，不要共用配置。')
     return d
 
 
@@ -1190,16 +1813,18 @@ def edit(d):
         text = input(f'{label} [{d[key]}]：').strip()
         if text:
             next_d[key] = int(text) if key == 'mbps' else text
+    if 'devices' in d:
+        next_d['paths'] = int(input(f"客户端并发路径 1–16 [{d['paths']}]：").strip() or d['paths'])
     validate(next_d)
     if next_d == d:
         print('  未作更改。')
         return
     metadata_only = server(next_d) == server(d)
-    if confirm('保存备注或地址（不重启线路）？' if metadata_only else '保存服务参数？若此线路正在运行会重启。',default=metadata_only):
+    if confirm('保存配置（不重启节点）？' if metadata_only else '保存服务参数？若此节点正在运行会重启。',default=metadata_only):
         backup()
         with working('保存并核对线路'):
             change(next_d,d)
-        print('已保存，请按需重新导出客户端配置。')
+        print('已保存，请按需重新导出客户端配置。并发路径由客户端设置，不会自动同步。')
     else:
         print('  已取消，保留原配置。')
 
@@ -1209,11 +1834,18 @@ STATE = {'active':('运行中','32'), 'inactive':('已停止','33'), 'failed':('
          'deactivating':('停止中','33')}
 
 
+def public_node(d):
+    row = {k:v for k,v in d.items() if k not in ('key','devices')}
+    if 'devices' in d:
+        row['device_count'] = len(d['devices'])
+    return row
+
+
 def line_rows():
     rows = []
     for i,d in records().items():
         state = state_of(i)
-        rows.append({**{k:v for k,v in d.items() if k!='key'}, 'state':state,'boot':enabled(i)})
+        rows.append({**public_node(d), 'state':state,'boot':enabled(i)})
     return rows
 
 
@@ -1228,7 +1860,7 @@ def line_view(rows, w, page=0, limit=None):
     if w<68:
         lines.insert(1, '  '+(extra if w>=42 else f'运行中 {online} / {len(rows)}'))
     if not rows:
-        return lines+['  暂无线。选 1 添加线路。']
+        return lines+['  暂无节点，请运行 tbsx add。']
     if limit is None:
         limit = len(rows)
     wide = w >= 68
@@ -1268,8 +1900,8 @@ def details(d):
     i = d['id']
     state,color = STATE.get(state_of(i),('未知','33'))
     print(f"  {i}  {d['name']}    {paint(state,color)}\n")
-    for field,value in [('服务器',d['host']),('UDP 端口',d['ports']),('客户端 IP',str(network(d)[2])+'/24'),
-                        ('导入模式',node_name(d) if 'profile' in d else '旧网段，请选 1 迁移'),
+    for field,value in [('服务器',d['host']),('UDP 端口',d['ports']),('隧道网段',str(network(d))),
+                        ('设备模式',f"{len(d['devices'])}/64 · 默认 {d['paths']} 路" if 'devices' in d else '单设备'),
                         ('隧道网卡',interface(i)),('开机自启','开启' if enabled(i) else '关闭'),
                         ('FEC 修复','开启' if d['fec'] else '关闭'),('下行限速',str(d['mbps'])+' Mbps' if d['mbps'] else '不限')]:
         print('  '+cell(field,14)+value)
@@ -1289,6 +1921,12 @@ def uninstall():
     if not OPENRC:
         UNIT.unlink()
         run('systemctl','daemon-reload')
+    other = OLD_CORE if CORE_VERSION==TARGET_CORE else TARGET_CORE
+    spare = LIB/other/'tsubasa-tun'
+    if not spare.parent.is_symlink() and not spare.is_symlink() and spare.is_file() and digest(spare.read_bytes()) in BINARY_HASHES[other].values():
+        spare.unlink()
+        with contextlib.suppress(OSError):
+            spare.parent.rmdir()
     CORE.unlink()
     for folder in (CORE.parent,LIB):
         with contextlib.suppress(OSError):
@@ -1304,20 +1942,27 @@ def interactive_tty():
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def show_export(d, kind, *, guided=False):
+def show_export(d, kind, *, guided=False, device=None, enhanced=False):
+    x = select_device(d,device)
     if kind == 'config':
         if guided:
             print('  首次使用：将下方完整内容保存为 yamabiko.toml，放在客户端程序旁。')
-            print('  已有配置请先备份。追加节点不要覆盖原文件，请改用分享链接。\n')
-        print(client(d),end='')
+            print('  已有配置请先备份。只有网卡地址、FEC 和路径设置相符时才可直接追加链接。\n')
+        print(client(d,device),end='')
         return
-    uri = link(d)  # Legacy profiles cannot safely use a standalone link.
+    uri = link(d,device)
+    if enhanced:
+        need('devices' in d,'增强分享仅支持多设备节点')
+        base,tag = uri.split('#',1)
+        uri = f"{base}&tun={x['ip']}%2F24&paths={d['paths']}&fec={int(d['fec'])}#{tag}"
+    note = f"设备 {x['id']} · 网卡 {x['ip']}/24 · FEC {'开' if d['fec'] else '关'} · 并发 {d.get('paths',1)} 路"
+    warning = '官方 yamabiko 不会从链接或二维码导入以上设置。首次使用请导出完整 TOML。'
     if guided:
-        print('  仅用于网卡模式 · 10.9.0.2/24 · FEC 开启。')
+        print('  '+note+'\n  '+warning)
         if kind == 'link':
             print('  只复制下方 tsubasa:// 开头的整行，不要复制提示文字。\n')
     else:
-        print('含密码，仅用于网卡模式 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tbsx config。',file=sys.stderr)
+        print('含密码，勿公开。'+note+'。'+warning,file=sys.stderr)
     if kind == 'link':
         print(uri)
         if guided:
@@ -1329,15 +1974,15 @@ def show_export(d, kind, *, guided=False):
         subprocess.run(['qrencode','-t','ANSIUTF8'],input=uri,text=True,check=True)
 
 
-def quick_export(d):
+def quick_export(d,device=None):
     """Post-commit UI only: a cancelled/failed export never undoes a working node."""
     if not interactive_tty():
         return False
     heading('导入 yamabiko')
-    print('  1  显示分享链接    已有统一配置，推荐')
+    print('  1  显示分享链接    仅适合已有匹配网卡地址的配置')
     print('  2  显示二维码      需要 qrencode 和可识别链接的扫码工具')
-    print('  3  显示完整 TOML   首次使用，或尚未配置网卡')
-    print('  0  返回主菜单      稍后也可选 8 / 9 / 7')
+    print('  3  显示完整 TOML   新设备推荐，含网卡地址和并发路径')
+    print('  0  返回            稍后可在「设备管理与分享」导出')
     choices = {'1':'link','2':'qr','3':'config'}
     try:
         while True:
@@ -1352,7 +1997,7 @@ def quick_export(d):
                 continue
             if not confirm('内容包含密码。确认在当前终端显示？'):
                 return False
-            show_export(d,choices[pick],guided=True)
+            show_export(d,choices[pick],guided=True,device=device)
             return True
     except (KeyboardInterrupt,EOFError):
         return False
@@ -1368,6 +2013,16 @@ def dispatch(a):
     if cmd == 'install':
         return install(a)
     need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
+    if cmd=='device':
+        return device_action(a)
+    if cmd=='check-update':
+        return check_update()
+    if cmd=='update':
+        return update_manager()
+    if cmd=='rollback-ui':
+        return rollback_ui()
+    if cmd in ('upgrade-core','rollback-core'):
+        return switch_core(cmd=='rollback-core',getattr(a,'archive',None))
     if cmd in ('list','status'):
         return list_lines(a.json)
     if cmd == 'add':
@@ -1384,7 +2039,8 @@ def dispatch(a):
         lines = records()
         need(len(lines)==1, '请刷新菜单后重试。')
         d = next(iter(lines.values()))
-        need(d.get('profile')==PROFILE,'请先执行 tbsx migrate。')
+        need(d.get('profile')==PROFILE or 'devices' in d,'请先执行 tbsx migrate。')
+        need(len(d.get('devices',[]))<=1,'请在「设备管理与分享」选择设备后导出。')
         print('  已有统一配置：粘贴链接，点「添加」后再点「保存」。')
         print('  旧 exits 需先转为 nodes。第一次使用请选完整 TOML。')
         return quick_export(d)
@@ -1427,6 +2083,9 @@ def dispatch(a):
         remove(i)
         print('已删除',i)
     elif cmd == 'reset':
+        if 'devices' in d:
+            x = select_device(d)
+            return device_action(argparse.Namespace(action='reset',device=x['id'],interactive=getattr(a,'interactive',False)))
         need(confirm('重置密码后旧客户端将无法连接，确认？'), '已取消')
         backup()
         updated = {**d,'key':secrets.token_hex(32)}
@@ -1446,15 +2105,21 @@ def dispatch(a):
         system(cmd,i)
         print('已更新开机自启，不改变当前运行状态。')
     elif cmd == 'config' and a.out:
+        text = client(d,a.device)
         with Path(a.out).open('x',encoding='utf8') as f:
-            f.write(client(d))
+            f.write(text)
         print('已保存：',a.out)
     elif cmd in ('config','link','qr'):
-        show_export(d,cmd,guided=getattr(a,'interactive',False))
+        show_export(d,cmd,guided=getattr(a,'interactive',False),device=a.device,enhanced=getattr(a,'enhanced',False))
     elif cmd == 'info':
         if getattr(a,'interactive',False):
             return details(d)
-        print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(d)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
+        info = dict(public_node(d),tun=interface(i),running=running(i),boot=enabled(i))
+        if 'devices' in d:
+            info['devices'] = [{k:x[k] for k in ('id','name','ip','enabled')} for x in d['devices']]
+        else:
+            info['client'] = str(network(d)[2])+'/24'
+        print(json.dumps(info,ensure_ascii=False,indent=2))
     elif cmd == 'log':
         log_cmd = ['tail','-n','60','-f',str(LOG_DIR/(i+'.log'))] if OPENRC else ['journalctl','--no-pager','-u',service(i),'-n','60','-f']
         subprocess.run(log_cmd,check=True)
@@ -1469,7 +2134,8 @@ def parser():
         s.add_argument('--host')
         s.add_argument('--name')
         s.add_argument('--port')
-        s.add_argument('--rate',type=int,default=0,help='Streams 下行上限 Mbps')
+        s.add_argument('--rate',type=int,help='Streams 下行上限 Mbps')
+        s.add_argument('--paths',type=int,choices=range(1,17),help='客户端并发路径，默认 4')
         if cmd == 'install':
             s.add_argument('--install-only',action='store_true')
             s.add_argument('--accept-rc',action='store_true')
@@ -1485,11 +2151,23 @@ def parser():
             s.add_argument('id',type=ident)
         if cmd == 'config':
             s.add_argument('--out',help='以 0600 新建文件，不覆盖已有文件')
+        if cmd in ('config','link','qr'):
+            s.add_argument('--device',type=ident,help='设备编号')
+        if cmd in ('link','qr'):
+            s.add_argument('--enhanced',action='store_true',help='附带 TBSX 扩展参数；官方客户端不识别扩展')
+    devices = sub.add_parser('device').add_subparsers(dest='action',required=True)
+    for action in ('list','add','rename','reset','enable','disable','del'):
+        s = devices.add_parser(action)
+        if action not in ('list','add'):
+            s.add_argument('device',type=ident)
+        if action in ('add','rename'):
+            s.add_argument('--name')
+    sub.add_parser('upgrade-core').add_argument('--archive')
     sub.add_parser('firewall').add_argument('action',choices=['check','fix'],nargs='?',default='check')
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
     sub.add_parser('migrate').add_argument('--rollback',action='store_true',help='还原未经修改的已迁移节点')
-    for cmd in ('doctor','backup','uninstall','update-ui','guide'):
+    for cmd in ('doctor','backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
         sub.add_parser(cmd)
     return p
 
@@ -1503,85 +2181,161 @@ def execute(a):
     if a.cmd == 'log':
         return dispatch(a)
     with lock('manager'):
+        if a.cmd not in ('update-ui','install') and (BASE/'installed.json').exists():
+            meta = read_json(BASE/'installed.json')
+            need(meta['version']==VERSION and meta['core']==CORE_VERSION,'版本已变化，请退出并重新执行 tbsx')
+            if hasattr(a,'expected_node'):
+                need(record_fingerprint(records())==a.expected_node,'节点或设备已被另一终端修改，请刷新后重试。')
         return dispatch(a)
 
 
-FAILURES = (Error, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError)
+FAILURES = (Error, OSError, ValueError, KeyError, TypeError, http.client.HTTPException, subprocess.SubprocessError, tarfile.TarError)
 
 
-ITEMS = {
-    '1':('添加线路','add'), '2':('线路详情','info'), '3':('修改线路','edit'),
-    '4':('启动线路','start'), '5':('停止线路','stop'), '6':('重启线路','restart'),
-    '7':('完整配置','config'), '8':('分享链接','link'), '9':('二维码','qr'),
-    '10':('实时日志','log'), '11':('重置密码','reset'), '12':('开启自启','enable'),
-    '13':('取消自启','disable'), '14':('删除线路','del'), '15':('系统诊断','doctor'),
-    '16':('修复规则','firewall fix'), '17':('检测 BBRv3','bbr auto'), '18':('撤销优化','bbr restore'),
-    '19':('备份线路','backup'), '20':('恢复线路','restore'), '21':('卸载工具','uninstall'),
+MENU_TITLES = {'1':'节点管理', '2':'设备管理与分享', '3':'系统 TCP 设置',
+               '4':'检查更新', '5':'更多操作'}
+MENU_CONFIRM = {
+    'stop':'停止节点？所有设备将断开。', 'restart':'重启节点？所有设备将短暂断开。',
+    'link':'显示含密码的分享链接？', 'qr':'显示含密码的二维码？',
+    'config':'显示含密码的完整配置？', 'firewall fix':'修复缺失的防火墙规则？',
+    'bbr enable':'启用系统自带 BBR + FQ？将修改全机 TCP 和默认队列。',
+    'bbr restore':'恢复原来的全机 TCP 和默认队列？',
 }
-GROUPS = [('线路管理',(1,2,3,4,5,6,14)), ('连接与自启',(8,9,7,10,12,13,11)), ('系统维护',(15,16,17,18,19,20,21))]
 
 
-def shortcuts(w,compact,first_label='添加节点'):
-    def text(n):
-        return first_label if n == 1 else ITEMS[str(n)][0]
-    def entry(n):
-        number = paint(f'{n:>2}', '33' if n in (11,14,21) else '36')
-        return number+'  '+text(n)
-    if compact:
-        cols = max(1,min(3,(w-2)//16))
-        items = [1,8,7,2,3,15]
-        return ['  '+'    '.join(entry(n) for n in items[j:j+cols]) for j in range(0,6,cols)] + ['  '+paint('m')+'   全部操作']
-    if w>=62:
-        stride = (w-2)//3
-        out = ['  '+''.join(paint(cell(group,stride),'1;36') for group,_ in GROUPS),'']
-        for j in range(7):
-            if j in (3,6):
-                out.append('')
-            line = '  '
-            for _,ids in GROUPS:
-                n=ids[j]
-                label=text(n)
-                line += entry(n)+cell(label,stride-4)[len(label):]
-            out.append(line.rstrip())
-        return out
-    out = []
-    for group,ids in GROUPS:
-        out.append('  '+paint(group,'1'))
-        for j in range(0,len(ids),2 if w>=36 else 1):
-            line = '  '+entry(ids[j])
-            if w>=36 and j+1<len(ids):
-                label = text(ids[j])
-                line += cell(label,w//2-5)[len(label):]+entry(ids[j+1])
-            out.append(line)
-        out.append('')
-    return out
+def menu_choices(section, rows, d):
+    if not section:
+        return {key:(title, key) for key,title in MENU_TITLES.items()}
+    if section == '1':
+        if not d:
+            return {'1':('创建节点','add')}
+        boot = rows[0]['boot']
+        choices = {'1':('查看节点详情','info'), '2':('修改节点配置','edit'),
+                   '3':('启动节点','start'), '4':('停止节点','stop'), '5':('重启节点','restart'),
+                   '6':('关闭开机自启','disable') if boot else ('开启开机自启','enable'),
+                   '7':('查看运行日志','log'), '8':('删除节点','del')}
+        if 'profile' not in d and 'devices' not in d:
+            choices['9'] = ('迁移网段','migrate')
+        return choices
+    if section == '2':
+        if not d:
+            return {}
+        choices = {'1':('添加设备','device add'), '2':('获取分享链接','link'),
+                   '3':('获取二维码','qr'), '4':('导出完整配置','config'),
+                   '5':('修改设备备注','device rename'), '6':('重置设备密码','device reset'),
+                   '7':('启用 / 停用设备','device toggle'), '8':('删除设备','device del')}
+        if 'devices' not in d:
+            choices = {k:choices[k] for k in (('2','3','4') if 'profile' in d else ('4',))}
+            choices['6'] = ('重置节点密码','reset')
+        return choices
+    if section == '3':
+        return {'1':('查看 BBR 状态','bbr status'), '2':('启用系统 BBR + FQ','bbr enable'),
+                '3':('还原网络设置','bbr restore')}
+    if section == '4':
+        return {'1':('检查更新与说明','check-update'), '2':('更新管理脚本','update'),
+                '3':('升级协议核心','upgrade-core'), '4':('回滚协议核心','rollback-core'),
+                '5':('回滚管理脚本','rollback-ui')}
+    return {'1':('备份配置','backup'), '2':('恢复配置','restore'), '3':('系统诊断','doctor'),
+            '4':('检查防火墙','firewall check'), '5':('修复防火墙','firewall fix'),
+            '6':('卸载 Tsubasa-X','uninstall')}
 
 
-def primary_action(rows):
-    if not rows:
-        return '添加节点','add'
-    if rows[0].get('profile') != PROFILE:
-        return '迁移网段','migrate'
-    return '导入指引','guide'
+def menu_system():
+    try:
+        system = platform.freedesktop_os_release()['PRETTY_NAME']
+    except (AttributeError, OSError, KeyError):
+        system = platform.system()
+    lines = [f'{system} · {platform.machine()} · {platform.release()}']
+    with contextlib.suppress(OSError):
+        tcp = Path('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip()
+        queue = Path('/proc/sys/net/core/default_qdisc').read_text().strip()
+        lines.append(f'TCP  {tcp}  ·  默认队列 {queue}')
+    return lines
 
 
-def dashboard(rows,w,h,page,expanded):
-    compact = (w<62 or h<21) and not expanded
-    actions = shortcuts(w,compact,primary_action(rows)[0])
-    if expanded and (w<62 or h<21):
-        size = max(1,h-4)
-        pages = max(1,(len(actions)+size-1)//size)
-        page %= pages
-        part = actions[page*size:(page+1)*size]
-        if pages>1:
-            part.append(f'  {page+1}/{pages}  [ 上页  ] 下页')
-        return '\n'.join([*part,'  m  返回线路总览']),page
-    limit = max(1,(h-len(actions)-10)//(2 if w<42 else 1))
-    pages = max(1,(len(rows)+limit-1)//limit)
-    page %= pages
-    lines = line_view(rows,w,page,limit)
-    lines += ['',*actions,'','  '+paint('─'*(w-4),'36')]
-    return '\n'.join(lines),page
+def menu_overview(section, rows, d):
+    if section == '4':
+        notes = ['选 1 查询 GitHub · 不自动升级']
+        if CORE_VERSION==OLD_CORE:
+            notes.append('可升至 310.29，需同步更换所有 Wire v1 客户端。')
+        return [*version_lines(),*notes]
+    if section == '3':
+        return [*menu_system(), '仅调整系统 TCP，不更换内核。', 'BBR 不等于已确认 BBRv3。']
+    if section == '5':
+        return []
+    if section == '2':
+        if not d:
+            return ['请先在节点管理创建节点。']
+        if 'devices' not in d:
+            return ['当前为单设备节点。', '升级说明见「检查更新」。']
+        return device_lines(d)
+    lines = [] if section else [*version_lines(), *menu_system()]
+    if not d:
+        return lines + ['暂无节点 · 选 1 创建节点']
+    row = rows[0]
+    state = STATE.get(row['state'], ('未知','33'))[0]
+    lines += [f"节点  {d['name']}", f"{state} · 自启{'开' if row['boot'] else '关'}",
+              f"UDP   {d['ports']} · FEC {'开' if d['fec'] else '关'}"]
+    if d.get('devices'):
+        lines.append(f"默认并发  {d.get('paths',4)} 路")
+        try:
+            lines.append(usage_summary(d))
+        except FAILURES:
+            lines.append('设备统计暂不可用')
+    else:
+        lines.append('单设备模式' if 'devices' not in d else '尚未添加设备')
+    return lines
+
+
+def menu_wrap(line,w):
+    # Keep full version/update notices readable on narrow SSH screens.
+    line = line.strip()
+    while line:
+        size = 0
+        for i,c in enumerate(line):
+            size += 2 if unicodedata.east_asian_width(c) in 'FW' else 1
+            if size > w-2:
+                break
+        else:
+            i = len(line)
+        yield '  '+line[:i]
+        line = line[i:].lstrip()
+
+
+def menu_dashboard(section, choices, overview, w, h, page):
+    title = MENU_TITLES.get(section, 'Tsubasa-X · 土拨鼠 X')
+    bar = '  '+paint('─'*(w-4),'36')
+    actions = []
+    for key,(label,cmd) in choices.items():
+        caution = cmd in MENU_CONFIRM or cmd in ('del','device del','device reset','uninstall','reset')
+        actions.append('  '+paint(key, '33' if caution else '36')+'  '+cell(label,w-5).rstrip())
+    actions.append('  '+paint('0','36')+'  '+('返回主菜单' if section else '退出脚本'))
+    lines = ['  '+paint(title)]
+    table = section=='2' and '1' in choices and overview
+    if table:
+        lines.append(overview[0])
+        overview = overview[1:]
+    groups = []
+    for line in overview:
+        # Keep a device's traffic with its name when the table spans several screens.
+        if not (table and groups and line.strip().startswith('↑')):
+            groups.append([])
+        groups[-1].extend(menu_wrap(line,w))
+    room = max(1, h-len(actions)-len(lines)-2)
+    if sum(map(len,groups))>room:
+        pages = [[]]
+        for group in groups:
+            if pages[-1] and len(pages[-1])+len(group)>room-1:
+                pages.append([])
+            pages[-1].extend(group)
+        page %= len(pages)
+        lines.extend(pages[page])
+        lines.append(f'  {page+1}/{len(pages)}  [ 上页  ] 下页')
+    else:
+        page = 0
+        for group in groups:
+            lines.extend(group)
+    return '\n'.join([*lines,bar,*actions]),page
 
 
 def draw_dashboard(text,first):
@@ -1595,83 +2349,96 @@ def draw_dashboard(text,first):
         time.sleep(.012)
 
 
-def menu_action(p, pick, rows):
-    title,cmd = primary_action(rows) if pick=='1' else ITEMS[pick]
+def menu_action(p, cmd, rows, d):
     args = cmd.split()
-    heading(f'{pick}  /  {title}')
-    if 2 <= int(pick) <= 14:
-        need(rows,'请先添加线路。')
-        if len(rows)==1:
-            selected=rows[0]
-        else:
-            for r in rows:
-                print(f"  {r['id']}   {r['name']}   {r['ports']}")
-            value = input('\n  线路 ID [回车返回]：').strip()
+    export = cmd in ('link','config','qr')
+    if export or cmd in ('info','edit','start','stop','restart','enable','disable','log','del','reset'):
+        need(len(rows)==1 and d, '请先创建节点。')
+        args.append(rows[0]['id'])
+    if (export and d.get('devices')) or (args[0]=='device' and cmd not in ('device add','device list')):
+        devices = d.get('devices',[])
+        need(devices,'请先添加设备。')
+        value = None
+        if len(devices)>1:
+            value = input('  设备 ID [回车返回]：').strip()
             if not value:
-                return
-            i=ident(value)
-            selected = next((r for r in rows if r['id']==i),None)
-            need(selected, '未找到此线路。')
-        args.append(selected['id'])
-        if pick!='2':
-            print(f"  {selected['id']}   {selected['name']}   UDP {selected['ports']}\n")
-    if pick == '20':
+                return False
+        device = select_device(d,value)
+        print(f"  设备 {device['id']}  {device['name']}")
+        if cmd == 'device toggle':
+            args[1] = 'disable' if device['enabled'] else 'enable'
+        if export:
+            args.append('--device')
+        args.append(device['id'])
+    if cmd == 'restore':
         path = input('  备份路径 [回车返回]：').strip()
         if not path:
-            return
-        args.append(path)
-    risky = {'7':'显示含密码的完整配置？','8':'显示含密码的分享链接？','9':'显示含密码的二维码？',
-             '18':'恢复原来的全机 TCP 和默认队列？', '5':'停止这条线路？当前连接将中断。',
-             '6':'重启这条线路？当前连接将短暂中断。','16':'修复缺失的防火墙规则？'}
-    if pick in risky and not confirm(risky[pick]):
+            return False
+        args.extend(['--',path])
+    if cmd in MENU_CONFIRM and not confirm(MENU_CONFIRM[cmd]):
         print('  已取消，未执行操作。')
-        return
-    if pick=='10':
-        print('  按 Ctrl+C 停止查看日志，不会停止线路。\n')
-    a=p.parse_args(args)
-    a.interactive=True
-    execute(a)
+        return False
+    if cmd == 'log':
+        print('  按 Ctrl+C 停止查看日志，不会停止节点。')
+    a = p.parse_args(args)
+    a.interactive = True
+    a.expected_node = record_fingerprint({d['id']:d} if d else {})
+    result = execute(a)
+    return cmd in ('uninstall','update','upgrade-core','rollback-core','rollback-ui') and result is not False
 
 
 def menu(p):
-    page, expanded, first = 0,False,True
+    section, page, first = '',0,True
     with screen():
         while True:
-            with working('刷新线路状态'):
+            with working('刷新状态'):
                 rows = line_rows()
-            text,page = dashboard(rows,width(),shutil.get_terminal_size().lines,page,expanded)
+                d = records().get(rows[0]['id']) if rows else None
+                choices = menu_choices(section,rows,d)
+                overview = menu_overview(section,rows,d)
+            text,page = menu_dashboard(section,choices,overview,width(),shutil.get_terminal_size().lines,page)
             draw_dashboard(text,first)
-            first=False
-            prompt = '  [回车刷新 · 0 退出]  › ' if width()>=34 else '  [0 退出] › '
+            first = False
             try:
-                pick = input('  '+paint('选择')+prompt).strip().lower()
+                pick = input('  选择 [回车刷新] › ').strip()
             except (KeyboardInterrupt,EOFError):
-                return
-            if pick=='0':
                 return
             if not pick:
                 continue
             if pick in ('[',']'):
                 page += 1 if pick==']' else -1
                 continue
-            if pick=='m':
-                expanded = not expanded
-                page = 0
+            if pick=='0':
+                if not section:
+                    return
+                section,page = '',0
                 continue
-            redraw()
             try:
-                need(pick in ITEMS,'请输入菜单中的编号。')
-                menu_action(p,pick,rows)
-                if pick == '21':
+                need(pick in choices,'请输入菜单中的编号。')
+                title,cmd = choices[pick]
+                if not section:
+                    section,page = pick,0
+                    continue
+                if section!='2':
+                    redraw()
+                heading(title)
+                if menu_action(p,cmd,rows,d):
+                    if interactive_tty():
+                        input('\n  按回车退出，重新运行 tbsx 使用当前版本 … ')
                     return
             except FAILURES as e:
                 print(paint('  提示：','33'),e)
             except (KeyboardInterrupt,SystemExit):
                 print('\n  已中断。')
-            input('\n  按回车返回菜单 … ')
+            try:
+                input('\n  按回车返回菜单 … ')
+            except (KeyboardInterrupt,EOFError):
+                return
 
 
 def main():
+    if sys.platform=='linux' and os.geteuid()==0 and (BASE/'installed.json').is_file():
+        select_core(read_json(BASE/'installed.json')['core'])
     p = parser()
     a = p.parse_args()
     need(sys.platform == 'linux' and os.geteuid()==0, '请在 Linux VPS 使用 sudo 或 root 运行')

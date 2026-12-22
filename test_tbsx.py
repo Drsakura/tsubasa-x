@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import unittest
@@ -58,33 +57,6 @@ class Tests(unittest.TestCase):
             self.assertFalse(real_confirm('继续？',default=True))
         self.assertIn('请输入 Y 或 N',self.printed.getvalue())
 
-    def test_terminal_sizes_and_paging(self):
-        rows=[{**line(f'{i:02d}'),'name':'新加坡-HK'*7,'state':'active','boot':True} for i in range(1,15)]
-        with patch.object(t,'terminal',return_value=True):
-            for w,h in [(39,22),(60,24),(68,24),(79,24),(99,32)]:
-                text,idx=t.dashboard(rows,w,h,0,False)
-                self.assertEqual(idx,0)
-                self.assertNotIn(line()['key'],text)
-                self.assertIn('下页',text)
-                self.assertIn('线路管理' if w>=62 else '全部操作',text)
-                self.assertLess(len(text.splitlines()),h)
-                stripped=re.sub(r'\x1b\[[0-9;]+m','',text)
-                for s in stripped.splitlines():
-                    self.assertLessEqual(sum(2 if t.unicodedata.east_asian_width(c) in 'WF' else 1 for c in s),w,(w,s))
-                self.assertNotEqual(t.dashboard(rows,w,h,-1,False)[1],0)
-            self.assertIn('检测 BBRv3',t.dashboard(rows,39,22,0,True)[0])
-
-    def test_netcatty_refresh_and_return(self):
-        rows=[{**line(),'state':'active','boot':True}]
-        with patch.object(t,'line_rows',return_value=rows),patch.object(t,'terminal',return_value=True),patch.object(t.time,'sleep') as delay,patch('builtins.input',side_effect=['','2','','0']),patch.object(t,'execute') as execute:
-            t.menu(t.parser())
-            self.assertEqual(execute.call_args.args[0].id,'01')
-            self.assertGreater(delay.call_count,0)
-        ui=self.printed.getvalue()
-        self.assertEqual(ui.count('\x1b[?1049h'),1)
-        self.assertEqual(ui.count('\x1b[?1049l'),1)
-        self.assertGreaterEqual(ui.count('\x1b[H\x1b[2J'),4)
-
     def test_spinner_stops_and_plain_mode(self):
         with patch.object(t,'terminal',return_value=True),patch.dict(os.environ,{'TBSX_NO_ANIMATION':''}):
             with self.assertRaises(KeyboardInterrupt):
@@ -101,10 +73,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.printed.getvalue()[len(output):],'纯文本\n')
 
     def test_dangerous_actions_require_explicit_y(self):
-        with patch.object(t,'confirm',real_confirm),patch('builtins.input',return_value=''),patch.object(t,'execute') as execute:
-            for key in ('5','6','7','8','9','16','18'):
-                t.menu_action(t.parser(),key,[line()])
-            execute.assert_not_called()
+        with patch.object(t,'confirm',real_confirm),patch('builtins.input',return_value=''):
             t.persist(line()); t.write_json(t.BASE/'installed.json',{})
             for cmd in ('del','reset'):
                 self.assertRaises(t.Error,t.dispatch,t.parser().parse_args([cmd,'01']))
@@ -136,7 +105,8 @@ class Tests(unittest.TestCase):
             check.return_value=f'{t.VERSION} / core {t.CORE_VERSION}'
             t.update_ui(); t.update_ui()
             self.assertEqual(check.call_count,2)
-            self.assertEqual(t.read_json(marker),{**meta,'version':t.VERSION})
+            self.assertEqual(t.read_json(marker)['version'],t.VERSION)
+            self.assertEqual(t.read_json(marker)['manager_sha256'],t.digest(t.BIN.read_bytes()))
             self.assertEqual((t.BASE/'backups/rc2-manager/tsux').read_bytes(),b'old')
             self.assertEqual(t.BIN.read_bytes(),Path(t.__file__).read_bytes())
             self.assertEqual(t.LEGACY_BIN.read_bytes(),t.alias_script().encode())
@@ -192,8 +162,8 @@ class Tests(unittest.TestCase):
         args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
         def response(*args,**kwargs):
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
-            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=response):
             t.install(args)
@@ -246,30 +216,30 @@ class Tests(unittest.TestCase):
 
     def test_add_success_offers_link_but_scripted_add_does_not(self):
         t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
-        with patch.object(t,'change'), patch.object(t,'quick_export') as offer, patch('builtins.input',side_effect=['Hong Kong','15300']):
+        with patch.object(t,'change'), patch.object(t,'quick_export') as offer, patch('builtins.input',side_effect=['Hong Kong','15300','','']):
             t.dispatch(t.parser().parse_args(['add','--name','A','--port','12345']))
             offer.assert_not_called()
             node=t.dispatch(t.parser().parse_args(['add']))
             offer.assert_called_once_with(node)
-            self.assertNotIn(node['key'],self.printed.getvalue())
+            self.assertNotIn(node['devices'][0]['key'],self.printed.getvalue())
 
     def test_interactive_install_export_outside_rollback(self):
         args=t.parser().parse_args(['install','--host','hk.example.org','--name','Test','--port','15500'])
         def mock_run(*args,**kwargs):
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
-            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'interactive_tty',return_value=True),patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=mock_run),patch.object(t,'check_bbr'),patch.object(t,'start'),patch.object(t,'show_export',side_effect=t.Error('test export error')),patch('builtins.input',side_effect=['1','']):
             t.install(args)
         self.assertTrue(t.BIN.is_file())
         self.assertEqual(t.get(1)['name'],'Test')
         self.assertIn('节点未受影响',self.printed.getvalue())
-        self.assertNotIn(t.get(1)['key'],self.printed.getvalue())
+        self.assertNotIn(t.get(1)['devices'][0]['key'],self.printed.getvalue())
 
     def test_default_line_label(self):
         t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
-        with patch.object(t,'change') as change,patch('builtins.input',side_effect=['','15300']):
+        with patch.object(t,'change') as change,patch('builtins.input',side_effect=['','15300','','']):
             d=t.add(t.parser().parse_args(['add']))
             self.assertEqual(t.node_name(d),'Tsu-X (hk.example.org:15300)')
             change.assert_called_once_with(d)
@@ -350,12 +320,12 @@ class Tests(unittest.TestCase):
     def test_cross_vps_nodes(self):
         a,b=[t.new_line('自用','node'+x+'.example.org','26000') for x in ('a','b')]
         self.assertEqual(t.network(a),t.network(b))
-        self.assertNotEqual(a['key'],b['key'])
+        self.assertNotEqual(a['devices'][0]['key'],b['devices'][0]['key'])
         self.assertNotEqual(t.node_name(a),t.node_name(b))
-        self.assertEqual(t.node_name(a),t.node_name({**a,'key':'c'*64}))
+        self.assertEqual(t.node_name(a),t.node_name({**a,'devices':[{**a['devices'][0],'key':'c'*64}]}))
         for d in (a,b):
             uri=urlsplit(t.link(d))
-            self.assertEqual((uri.username,uri.hostname,uri.port),(d['key'],d['host'],26000))
+            self.assertEqual((uri.username,uri.hostname,uri.port),(d['devices'][0]['key'],d['host'],26000))
             self.assertEqual(unquote(uri.fragment),t.node_name(d))
             self.assertIn('10.9.0.2/32',t.rule_specs(d,'eth0')[2][2])
         self.assertRaises(t.Error,t.validate,{**a,'fec':False})
@@ -394,9 +364,6 @@ class Tests(unittest.TestCase):
         self.assertEqual(t.get(1),d)
 
     def test_client_exports_and_menu_follow_profile(self):
-        self.assertEqual(t.primary_action([])[1],'add')
-        self.assertEqual(t.primary_action([legacy()])[1],'migrate')
-        self.assertEqual(t.primary_action([line()])[1],'guide')
         t.write_json(t.BASE/'installed.json',{})
         t.persist(line())
         with contextlib.redirect_stderr(io.StringIO()):
@@ -407,6 +374,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.printed.getvalue(),t.client(line()))
 
     def test_restore_single_legacy_standardizes(self):
+        self.stack.enter_context(patch.object(t,'CORE_VERSION',t.OLD_CORE))
         old={**legacy(),'fec':False}
         item=dict(line=old,online=False,boot=False)
         file=t.BASE/'saved.json'
@@ -432,6 +400,7 @@ class Tests(unittest.TestCase):
         with patch.object(Path,'read_text',side_effect=['32768 60999','15000-32699,61000-65535']), patch.object(t,'occupied',return_value={32704:[]}):
             interval=t.ports(t.auto_ports({}))
         self.assertTrue(32700<=interval.start<interval.stop<=32768)
+        self.assertEqual(len(interval),4)
         self.assertNotIn(32704,interval)
 
     def test_bad_values(self):
@@ -490,6 +459,7 @@ class Tests(unittest.TestCase):
         self.assertFalse((t.BASE/'01.toml').exists())
 
     def test_backup_restore_offline(self):
+        self.stack.enter_context(patch.object(t,'CORE_VERSION',t.OLD_CORE))
         t.persist(line())
         with patch.object(t,'running',return_value=False), patch.object(t,'enabled',return_value=False):
             f=t.backup()
@@ -603,8 +573,8 @@ class Tests(unittest.TestCase):
             if t.OPENRC:
                 self.assertNotEqual(args[0],'systemctl')
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
-            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'preflight'), patch.object(t.platform,'machine',return_value='x86_64'), patch.object(t.shutil,'which',return_value=None), patch.object(t,'download',return_value=b'fake') as download, patch.object(t,'run',side_effect=response):
             t.install(args); t.change(line(),online=False,boot=False); t.install(args)
