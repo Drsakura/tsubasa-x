@@ -1,0 +1,239 @@
+"""Offline regression tests. Never call the host's service manager or firewall."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import tsux as t
+
+
+def line(i='01', port='15300-15307'):
+    return dict(id=i, name='香港 HK-'+i, host='hk.example.org', ports=port,
+                key='f'*64, mbps=0, fec=True)
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        folder = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.folder = folder
+        self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',
+            CORE=folder/'lib'/'301.01'/'core',UNIT=folder/'service',
+            BBR_CONF=folder/'bbr.conf',FORWARD_LEASE=folder/'lease'))
+        self.stack.enter_context(patch.object(t,'run',side_effect=AssertionError('unexpected command')))
+        self.stack.enter_context(patch.object(t,'bind_check'))
+        self.stack.enter_context(patch.object(t,'routes',return_value=[]))
+        self.stack.enter_context(patch.object(t,'confirm',return_value=True))
+        self.printed = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def test_cli(self):
+        self.assertEqual(t.parser().parse_args(['config','1']).id,'01')
+        self.assertTrue(t.parser().parse_args(['install','--accept-rc','--bbr']).bbr)
+        self.assertRaises(t.Error,t.ident,'../x')
+        self.assertRaises(t.Error,t.ident,'255')
+
+    def test_port_bounds(self):
+        for v in ['0','80','1-2','65536','1300-1299','12000-12064','53:90','3000;']:
+            self.assertRaises(t.Error,t.ports,v)
+        self.assertEqual(len(t.ports('12000-12063')),64)
+        self.assertEqual(t.port_text(t.ports('65535')),'65535')
+
+    def test_overlapping_stopped_line(self):
+        t.persist(line())
+        self.assertRaises(t.Error,t.change,line('02','15307-15312'))
+        self.assertEqual(list(t.records()),['01'])
+
+    def test_allocation(self):
+        t.persist(line())
+        with patch.object(t,'routes',return_value=[t.network('02')]):
+            d=t.new_line('工作机','192.0.2.7','26000')
+        self.assertEqual(d['id'],'03')
+        self.assertEqual(len(d['key']),64)
+        self.assertNotEqual(d['key'],line()['key'])
+
+    def test_auto_port_excludes_reserved(self):
+        with patch.object(Path,'read_text',side_effect=['32768 60999','15000-32699,61000-65535']), patch.object(t,'occupied',return_value={32704:[]}):
+            interval=t.ports(t.auto_ports({}))
+        self.assertTrue(32700<=interval.start<interval.stop<=32768)
+        self.assertNotIn(32704,interval)
+
+    def test_bad_values(self):
+        for k,v in [('name','n\n[evil]'),('name','x=y'),('host','x:99'),('host','x\nfoo'),('host','0.0.0.0'),('key','xxx'),('mbps',-1),('fec',1)]:
+            self.assertRaises(t.Error,t.validate,{**line(),k:v})
+
+    def test_toml_and_link(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest('TOML 独立解析测试需 Python 3.11+')
+        d={**line(),'mbps':100}
+        s,c=tomllib.loads(t.server(d)),tomllib.loads(t.client(d))
+        self.assertEqual(s['password'],c['password'])
+        self.assertEqual(s['listen'],'0.0.0.0:15300-15307')
+        self.assertEqual(s['max-rate'],'100M')
+        self.assertEqual(s['tun-addr'],'10.90.1.1/24')
+        self.assertEqual(c['tun-addr'],'10.90.1.2/24')
+        self.assertFalse(s['cc'] or s['gateway'])
+        self.assertTrue(s['streams'] and c['streams']['tcp'])
+        self.assertEqual(s['fec'],c['fec']['enabled'])
+        self.assertEqual(c['exits'],['香港 HK-01=hk.example.org:15300'])
+        self.assertIn('%20HK-01',t.link(d))
+        self.assertNotIn(d['key'],t.SERVICE)
+
+    def test_no_secret_in_list(self):
+        t.persist(line())
+        with patch.object(t,'run',return_value=subprocess.CompletedProcess([],0,'active','')):
+            t.list_lines(True)
+        text=self.printed.getvalue()
+        self.assertNotIn(line()['key'],text)
+        self.assertEqual(json.loads(text)[0]['state'],'active')
+
+    def test_external_edit_protected(self):
+        t.persist(line())
+        (t.BASE/'01.toml').write_text('edited')
+        self.assertRaises(t.Error,t.change,{**line(),'ports':'17000'},line())
+        self.assertEqual((t.BASE/'01.toml').read_text(),'edited')
+
+    def test_rollback_edit(self):
+        t.persist(line())
+        with patch.object(t,'running',return_value=True), patch.object(t,'enabled',return_value=False), patch.object(t,'stop'), patch.object(t,'start',side_effect=[t.Error('failure'),None]) as start:
+            self.assertRaisesRegex(t.Error,'已回滚',t.change,{**line(),'ports':'17000'},line())
+            self.assertEqual(start.call_count,2)
+            self.assertEqual(start.call_args.args[0],line())
+        self.assertEqual(t.get('01'),line())
+        t.in_sync(line())
+
+    def test_rollback_create(self):
+        with patch.object(t,'start',side_effect=t.Error('failed')), patch.object(t,'system'):
+            self.assertRaisesRegex(t.Error,'已回滚',t.change,line())
+        self.assertEqual(t.records(),{})
+        self.assertFalse((t.BASE/'01.toml').exists())
+
+    def test_backup_restore_offline(self):
+        t.persist(line())
+        with patch.object(t,'running',return_value=False), patch.object(t,'enabled',return_value=False):
+            f=t.backup()
+        t.drop_files('01')
+        t.restore(f)
+        self.assertEqual(t.get(1),line())
+        t.persist({**line(),'name':'外部数据'})
+        self.assertRaises(t.Error,t.restore,f)
+        self.assertEqual(t.get(1)['name'],'外部数据')
+
+    def test_backup_rolls_back_new_lines(self):
+        t.persist(line())
+        t.persist(line('02','26000'))
+        with patch.object(t,'running',return_value=True), patch.object(t,'enabled',return_value=True):
+            f=t.backup()
+        t.drop_files('01'); t.drop_files('02')
+        with patch.object(t,'start',side_effect=[None,t.Error('fail')]), patch.object(t,'system'):
+            self.assertRaises(t.Error,t.restore,f)
+        self.assertEqual(t.records(),{})
+
+    def test_firewall_ownership(self):
+        a=t.rule_specs(line(),'eth0'); b=t.rule_specs(line('02','30000'),'eth0')
+        self.assertIn('15300:15307',a[-1][2])
+        self.assertIn('udp',a[-1][2])
+        self.assertTrue(all('tsubasa-x:01' in args for _,_,args in a))
+        self.assertFalse(any(rule in a for rule in b))
+        self.assertIn('10.90.1.2/32',a[2][2])
+
+    def fake_net(self):
+        rules=[]
+        fwd=['0']
+        def ipt(spec,op):
+            if op=='-C': return spec in rules
+            if op=='-I': rules.append(spec)
+            elif op=='-D': rules.remove(spec)
+            else: self.fail(op)
+            return True
+        def sysctl(*args):
+            self.assertEqual(args[:2],('sysctl','-w'))
+            fwd[0]=args[-1][-1]
+        self.stack.enter_context(patch.object(t,'ipt',side_effect=ipt))
+        self.stack.enter_context(patch.object(t,'wan',return_value='eth0'))
+        self.stack.enter_context(patch.object(t,'firewall_check'))
+        self.stack.enter_context(patch.object(t,'output',side_effect=lambda *args:fwd[0] if args[0]=='sysctl' else ''))
+        self.stack.enter_context(patch.object(t,'run',side_effect=sysctl))
+        return rules,fwd
+
+    def test_two_instances_network(self):
+        rules,fwd=self.fake_net()
+        d=line(); b=line('02','25000')
+        t.persist(d); t.persist(b)
+        t.net_up(d); t.net_up(b)
+        self.assertEqual(len(rules),8)
+        t.net_down('01')
+        self.assertEqual(rules,t.rule_specs(b,'eth0'))
+        self.assertEqual(fwd[0],'1')
+        t.net_down('02')
+        self.assertEqual(fwd[0],'0')
+        self.assertFalse(rules)
+
+    def test_firewall_failure_cleanup(self):
+        rules,fwd=self.fake_net()
+        t.persist(line())
+        old=t.ipt.side_effect
+        def fail(spec,op):
+            if op=='-I' and spec[1]=='INPUT': raise t.Error('blocked')
+            return old(spec,op)
+        t.ipt.side_effect=fail
+        self.assertRaisesRegex(t.Error,'blocked',t.net_up,line())
+        self.assertEqual(fwd[0],'0')
+        self.assertFalse(rules or t.rules_path('01').exists())
+
+    def test_preexisting_forwarding_survives(self):
+        rules,fwd=self.fake_net()
+        fwd[0]='1'
+        t.persist(line()); t.net_up(line()); t.net_down('01')
+        self.assertEqual(fwd[0],'1')
+        self.assertFalse(rules)
+
+    def test_unknown_version_does_not_enable(self):
+        with patch.object(t.shutil,'which',return_value=None), patch.object(t,'output',side_effect=['cubic','fq_codel','reno cubic bbr']), patch.object(t,'bbr_version',return_value='未知'):
+            t.bbr('auto')
+        self.assertFalse(t.BBR_CONF.exists())
+
+    def test_bbr_restore(self):
+        values={t.TCP:'cubic',t.QUEUE:'fq_codel','net.ipv4.tcp_available_congestion_control':'bbr reno'}
+        old=values.copy()
+        def change(*args):
+            key,value=args[-1].split('='); values[key]=value
+        with patch.object(t.shutil,'which',return_value=None), patch.object(t,'output',side_effect=lambda *args: values[args[-1]]), patch.object(t,'run',side_effect=change), patch.object(t,'bbr_version',return_value='3'):
+            t.bbr('auto')
+            self.assertEqual(values[t.TCP],'bbr')
+            self.assertTrue(t.BBR_CONF.exists())
+            t.bbr('restore')
+            self.assertEqual(values,old)
+            self.assertFalse(t.BBR_CONF.exists())
+
+    def test_bad_archive(self):
+        self.assertRaisesRegex(t.Error,'SHA256',t.extract_core,b'bad archive','amd64')
+
+    def test_install_rollback(self):
+        args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
+        with patch.object(t,'preflight'), patch.object(t.platform,'machine',return_value='x86_64'), patch.object(t.shutil,'which',return_value=None), patch.object(t,'download',return_value=b'fake'), patch.object(t,'run',return_value=subprocess.CompletedProcess([],0,'','')):
+            self.assertRaisesRegex(t.Error,'Wire Protocol',t.install,args)
+        self.assertFalse(t.CORE.exists() or t.BIN.exists() or t.UNIT.exists())
+
+    def test_installer_idempotent(self):
+        args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
+        def response(*args,**kwargs):
+            text=''
+            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            return subprocess.CompletedProcess(args,0,text,'')
+        with patch.object(t,'preflight'), patch.object(t.platform,'machine',return_value='x86_64'), patch.object(t.shutil,'which',return_value=None), patch.object(t,'download',return_value=b'fake') as download, patch.object(t,'run',side_effect=response):
+            t.install(args); t.persist(line()); t.install(args)
+            self.assertEqual(download.call_count,1)
+            self.assertEqual(t.get(1),line())
+            t.drop_files('01'); t.uninstall()
+        self.assertFalse(t.CORE.exists() or t.BIN.exists() or t.UNIT.exists())
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -1,0 +1,1024 @@
+#!/usr/bin/env bash
+# Tsubasa-X | generated from build.py and tsux.py. No remote script loading.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+main() {
+if [[ ${1:-} == --help ]]; then
+    echo 'sudo bash install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
+    echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
+    exit 0
+fi
+[[ $(uname -s) == Linux && $EUID == 0 ]] || { echo '请在 Linux 测试 VPS 使用 sudo bash install.sh' >&2; exit 1; }
+[[ -d /run/systemd/system && -c /dev/net/tun ]] || { echo '需要 systemd 和 /dev/net/tun。' >&2; exit 1; }
+if [[ ! -t 0 && -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+missing=0
+for cmd in ss ip iptables sysctl; do command -v "$cmd" >/dev/null || missing=1; done
+if [[ ! -x /usr/bin/python3 || $missing == 1 || ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    echo '需要 python3、iproute2、iptables、procps 和 ca-certificates。'
+    command -v apt-get >/dev/null || { echo '请先手动安装依赖。'; exit 1; }
+    read -r -p '通过 apt 安装缺失的依赖？[y/N] ' answer || exit 1
+    [[ $answer == y || $answer == Y ]] || exit 1
+    apt-get update
+    apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
+fi
+/usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
+work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
+trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' EXIT
+cat > "$work/tsux.py" <<'TSUX_PY_END'
+#!/usr/bin/python3 -I
+# Tsubasa-X managed CLI
+"""Single-host manager for operator-owned Tsubasa instances. Python >= 3.10."""
+import argparse
+import contextlib
+import copy
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import quote
+from urllib.request import urlopen
+
+VERSION = '0.1.0-rc.1'
+CORE_VERSION = '301.01'
+HASHES = {
+    'amd64': '274b2393b4927811ea13f1f74b99970e4a4fa29a35f280607067046c38089b7e',
+    'arm64': 'dd73f3ab2891d03f1506cc93346db0f5e918f7cbc4fe3a1a2921595fd4543ebe',
+}
+BASE = Path('/etc/tsubasa-x')
+LIB = Path('/usr/local/lib/tsubasa-x')
+BIN = Path('/usr/local/bin/tsux')
+UNIT = Path('/etc/systemd/system/tsubasa-x@.service')
+CORE = LIB / CORE_VERSION / 'tsubasa-tun'
+BBR_CONF = Path('/etc/sysctl.d/99-tsubasa-x-bbr.conf')
+FORWARD_LEASE = Path('/run/tsubasa-x.forward')
+MARK = '# Managed by Tsubasa-X'
+SERVICE = MARK + '''
+[Unit]
+Description=Tsubasa-X UDP instance %i
+Wants=network-online.target
+After=network-online.target ufw.service netfilter-persistent.service
+StartLimitIntervalSec=90
+StartLimitBurst=3
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/bin/tsux _up %i
+ExecStart=/usr/local/lib/tsubasa-x/''' + CORE_VERSION + '''/tsubasa-tun -config /etc/tsubasa-x/%i.toml
+ExecStopPost=/usr/local/bin/tsux _down %i
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UnsetEnvironment=TSUBASA_PASSWORD
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+class Error(Exception):
+    pass
+
+
+def need(condition, message):
+    if not condition:
+        raise Error(message)
+
+
+def run(*args, allowed=(0,), timeout=90):
+    p = subprocess.run([str(x) for x in args], capture_output=True, text=True,
+                       errors='replace', timeout=timeout, stdin=subprocess.DEVNULL)
+    if p.returncode not in allowed:
+        raise Error(f'{args[0]} 执行失败 ({p.returncode})：{(p.stderr or p.stdout).strip()[:360]}')
+    return p
+
+
+def output(*args):
+    return run(*args).stdout.strip()
+
+
+def atomic(file, data, mode=0o600):
+    if isinstance(data, str):
+        data = data.encode()
+    fd, tmp = tempfile.mkstemp(dir=file.parent, prefix='.tsux-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            if os.name == 'posix':
+                os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, file)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def write_json(file, obj):
+    atomic(file, json.dumps(obj, ensure_ascii=False, indent=2) + '\n')
+
+
+def read_json(file):
+    try:
+        return json.loads(file.read_bytes())
+    except (UnicodeError, ValueError) as e:
+        raise Error(f'{file} 无法解析，未覆盖原文件') from e
+
+
+@contextlib.contextmanager
+def lock(name, wait=False):
+    import fcntl
+    with (BASE / (name + '.lock')).open('a') as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Error('另一个管理操作正在执行，请稍后重试') from None
+        yield
+
+
+def ident(s):
+    need(re.fullmatch(r'[0-9]{1,3}', str(s)) and 1 <= int(s) <= 254, 'ID 应为 1–254')
+    return f'{int(s):02d}'
+
+
+def ports(s):
+    m = re.fullmatch(r'([0-9]{1,5})(?:-([0-9]{1,5}))?', str(s))
+    need(m, '端口应为 15300 或 15300-15307')
+    a, b = int(m[1]), int(m[2] or m[1])
+    need(1024 <= a <= b <= 65535 and b - a < 64, '允许 1024–65535，连续端口最多 64 个')
+    return range(a, b+1)
+
+
+def port_text(r):
+    return str(r.start) if len(r) == 1 else f'{r.start}-{r.stop-1}'
+
+
+def hostname(s):
+    need(isinstance(s, str) and 0 < len(s) <= 253, '请输入公网 IPv4 或域名，不要加端口')
+    if re.fullmatch(r'[0-9.]+', s):
+        addr = ipaddress.IPv4Address(s)
+        need(not (addr.is_unspecified or addr.is_loopback or addr.is_multicast), '不能使用回环、组播或未指定地址')
+    else:
+        need(all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', x)
+                 for x in s.split('.')), '域名非法，请使用 ASCII 域名')
+    return s
+
+
+def validate(d):
+    need(isinstance(d, dict) and set(d) == {'id','name','host','ports','key','mbps','fec'}, '线路记录格式不符')
+    need(ident(d['id']) == d['id'], 'ID 格式错误')
+    need(isinstance(d['name'], str) and re.fullmatch(r'[\w .()\-]{1,48}', d['name']) and d['name'].strip(), '备注限 1–48 个中英文、数字、空格、点、括号、短横线和下划线')
+    hostname(d['host'])
+    need(port_text(ports(d['ports'])) == d['ports'], '端口格式错误')
+    need(type(d['mbps']) is int and 0 <= d['mbps'] <= 100000, '限速为 0–100000 Mbps，0 不限速')
+    need(type(d['fec']) is bool and isinstance(d['key'], str) and re.fullmatch('[0-9a-f]{64}', d['key']), '线路密钥或 FEC 数据损坏')
+    return d
+
+
+def records():
+    result = {}
+    for f in sorted(BASE.glob('[0-9]*.json')):
+        d = validate(read_json(f))
+        need(f.stem == d['id'], '文件名与线路 ID 不一致')
+        result[f.stem] = d
+    return result
+
+
+def get(n):
+    i = ident(n)
+    d = records().get(i)
+    need(d, f'没有线路 {i}')
+    return d
+
+
+def network(i):
+    return ipaddress.ip_network(f'10.90.{int(ident(i))}.0/24')
+
+
+def service(i):
+    return f'tsubasa-x@{ident(i)}.service'
+
+
+def interface(i):
+    return 'tsux' + ident(i)
+
+
+def server(d):
+    validate(d)
+    addr = network(d['id'])[1]
+    rate = f'max-rate = "{d["mbps"]}M"\n' if d['mbps'] else ''
+    # Network hooks own NAT and forwarding; never let a second component undo them.
+    return f'''{MARK}
+mode = "server"
+transport = "udp"
+listen = "0.0.0.0:{d['ports']}"
+tun = "{interface(d['id'])}"
+tun-addr = "{addr}/24"
+password = "{d['key']}"
+gateway = false
+streams = true
+fec = {str(d['fec']).lower()}
+obfs = true
+cc = false
+{rate}'''
+
+
+def endpoint(d):
+    return f"{d['host']}:{ports(d['ports']).start}"
+
+
+def client(d):
+    validate(d)
+    return f'''# yamabiko · {d['name']} · 私密配置，请勿公开
+password = "{d['key']}"
+exits = ["{d['name']}={endpoint(d)}"]
+tun-addr = "{network(d['id'])[2]}/24"
+control = "127.0.0.1:9301"
+transport = "udp"
+
+[fec]
+enabled = {str(d['fec']).lower()}
+
+[obfs]
+enabled = true
+
+[streams]
+tcp = true
+udp = false
+'''
+
+
+def link(d):
+    validate(d)
+    return f"tsubasa://{d['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(d['name'], safe='')}"
+
+
+def running(i):
+    return run('systemctl','is-active','--quiet',service(i),allowed=(0,3,4)).returncode == 0
+
+
+def enabled(i):
+    return run('systemctl','is-enabled','--quiet',service(i),allowed=(0,1,3,4)).returncode == 0
+
+
+def system(action, i):
+    run('systemctl',action,service(i))
+
+
+def occupied():
+    rows = output('ss','-H','-lunp').splitlines()
+    result = {}
+    for row in rows:
+        cols = row.split()
+        if len(cols) >= 5 and cols[3].rsplit(':',1)[-1].isdigit():
+            result.setdefault(int(cols[3].rsplit(':',1)[1]), []).append(row)
+    return result
+
+
+def check_ports(interval, lines, skip=None):
+    for i, other in lines.items():
+        if i != skip and set(interval).intersection(ports(other['ports'])):
+            raise Error(f"端口与线路 {i}（{other['ports']}）重叠，已停止的线路同样保留端口")
+
+
+def bind_check(interval):
+    with contextlib.ExitStack() as stack:
+        for port in interval:
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            try:
+                sock.bind(('0.0.0.0', port))
+            except OSError as e:
+                raise Error(f'UDP {port} 无法绑定：{e}') from e
+
+
+def auto_ports(lines):
+    lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    taken = set(occupied()) | set(range(lo,hi+1))
+    for d in lines.values():
+        taken.update(ports(d['ports']))
+    for s in Path('/proc/sys/net/ipv4/ip_local_reserved_ports').read_text().strip().split(','):
+        if s:
+            low, _, high = s.partition('-')
+            taken.update(range(int(low), int(high or low)+1))
+    choices = list(range(15000, 65529, 8))
+    secrets.SystemRandom().shuffle(choices)
+    for a in choices:
+        span = range(a, a+8)
+        if taken.isdisjoint(span):
+            try:
+                bind_check(span)
+                return port_text(span)
+            except Error:
+                continue
+    raise Error('未找到连续 8 个可用 UDP 端口，请手动指定')
+
+
+def routes():
+    entries = json.loads(output('ip','-j','-4','route','show','table','all'))
+    return [ipaddress.ip_network(x['dst'], strict=False) for x in entries
+            if x.get('dst') not in (None,'default','0.0.0.0/0')]
+
+
+def new_line(name, host, port='', rate=0, fec=True):
+    lines = records()
+    nets = routes()
+    for n in range(1,255):
+        i = ident(n)
+        if i in lines or (BASE / (i+'.toml')).exists() or (Path('/sys/class/net') / interface(i)).exists():
+            continue
+        if not any(network(i).overlaps(net) for net in nets):
+            break
+    else:
+        raise Error('10.90.0.0/16 内没有可分配的独立 /24 网段')
+    spec = port_text(ports(port)) if port else auto_ports(lines)
+    return validate(dict(id=i, name=name.strip(), host=host, ports=spec, key=secrets.token_hex(32), mbps=rate, fec=fec))
+
+
+def persist(d):
+    text = server(d)
+    atomic(BASE / (d['id']+'.toml'), text)
+    write_json(BASE / (d['id']+'.json'), d)
+
+
+def in_sync(d):
+    file = BASE / (d['id']+'.toml')
+    need(file.is_file() and file.read_bytes() == server(d).encode(), '服务配置有外部修改，不自动覆盖；请先备份并核对')
+
+
+def healthy(d):
+    i = d['id']
+    for _ in range(20):
+        pid = output('systemctl','show','-p','MainPID','--value',service(i))
+        if pid.isdigit() and int(pid) and running(i):
+            sockets = occupied()
+            if (Path('/sys/class/net') / interface(i)).exists() and all(
+                    any(f'pid={pid},' in row for row in sockets.get(p, [])) for p in ports(d['ports'])):
+                return
+        time.sleep(.35)
+    raise Error(f'网卡或 UDP 监听检查未通过，请查看 journalctl -u {service(i)} -n 40')
+
+
+def start(d):
+    i = d['id']
+    in_sync(d)
+    if not running(i):
+        run('systemctl','reset-failed',service(i),allowed=(0,1))
+        try:
+            system('start',i)
+            healthy(d)
+        except (Exception, KeyboardInterrupt):
+            system('stop', i)
+            raise
+    else:
+        healthy(d)
+
+
+def stop(i):
+    system('stop', i)
+    if rules_path(i).exists():
+        with lock('network',wait=True):
+            need(not running(i), '线路重新启动，跳过清理')
+            net_down(i)
+    need(not (BASE / (i+'.rules')).exists(), f'线路 {i} 有规则尚未清理；请检查防火墙后重试')
+
+
+def drop_files(i):
+    for ext in ('.toml','.json'):
+        (BASE / (ident(i)+ext)).unlink(missing_ok=True)
+
+
+def change(d, old=None, online=True, boot=True):
+    validate(d)
+    i = d['id']
+    lines = records()
+    need(lines.get(i) == old, '磁盘记录已改变，请重新操作')
+    check_ports(ports(d['ports']), lines, i)
+    need(not any(x['name'] == d['name'] and k != i for k,x in lines.items()), '备注重复')
+    if old:
+        in_sync(old)
+        if server(d) == server(old):
+            write_json(BASE / (i+'.json'), d)
+            return
+        online, boot = running(i), enabled(i)
+    else:
+        need(not (BASE / (i+'.toml')).exists() and not (BASE / (i+'.rules')).exists(), '发现同名资源，请检查残留')
+    existing = set(ports(old['ports'])) if old and online else set()
+    bind_check(set(ports(d['ports'])) - existing)
+    if old:
+        stop(i)
+    try:
+        persist(d)
+        if online:
+            start(d)
+        if not old and boot:
+            system('enable',i)
+    except (Exception, KeyboardInterrupt) as cause:
+        try:
+            stop(i)
+            if old:
+                persist(old)
+                if online:
+                    start(old)
+            else:
+                system('disable',i)
+                drop_files(i)
+        except Exception as failure:
+            raise Error(f'变更失败：{cause}；回滚未完成：{failure}。请检查线路 {i}') from failure
+        raise Error(f'变更失败，已回滚：{cause}') from cause
+
+
+def remove(i):
+    d = get(i)
+    in_sync(d)
+    stop(i)
+    system('disable',i)
+    drop_files(i)
+
+
+def extract_core(blob, arch):
+    need(hmac.compare_digest(hashlib.sha256(blob).hexdigest(), HASHES[arch]), '安装包 SHA256 不符，拒绝安装')
+    member = f'tsubasa-{CORE_VERSION}-linux-{arch}/tsubasa-tun'
+    with tarfile.open(fileobj=io.BytesIO(blob), mode='r:gz') as tf:
+        m = tf.getmember(member)
+        need(m.isfile() and 0 < m.size <= 100*1024**2, '核心包结构不符')
+        binary = tf.extractfile(m).read()
+        need(binary.startswith(b'\x7fELF') and len(binary) == m.size, '无效 ELF 文件')
+        need(int.from_bytes(binary[18:20],'little') == {'amd64':62,'arm64':183}[arch], 'ELF 架构不匹配')
+        return binary
+
+
+def download(arch, local):
+    filename = f'tsubasa-{CORE_VERSION}-linux-{arch}.tar.gz'
+    url = f'https://github.com/AFK-in-RL/tsubasa/releases/download/v{CORE_VERSION}/{filename}'
+    print(f'固定版本：{filename}，正在校验…')
+    with (Path(local).open('rb') if local else urlopen(url,timeout=90)) as source:
+        return extract_core(source.read(64*1024**2), arch)
+
+
+def preflight():
+    need(Path('/run/systemd/system').is_dir(), '需要正在运行的 systemd')
+    need(Path('/dev/net/tun').is_char_device(), '需要 /dev/net/tun，请先向 VPS 提供商开启 TUN')
+    missing = [tool for tool in ('systemctl','ip','ss','iptables','sysctl','journalctl') if not shutil.which(tool)]
+    need(not missing, '缺少命令：' + ', '.join(missing) + '；Debian/Ubuntu 请安装 iproute2 iptables procps systemd')
+    firewall_check()
+    wan()
+
+
+def install(args):
+    preflight()
+    arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
+    need(arch, '仅提供 Linux amd64 和 arm64')
+    marker = BASE / 'installed.json'
+    if marker.exists():
+        need(read_json(marker).get('version') == VERSION and CORE.exists() and BIN.exists() and UNIT.exists(), '已有其他版本或安装不完整，停止覆盖')
+        print('当前版本已安装，保留所有线路。运行 tsux 进入菜单。')
+        return
+    need(not any(p.exists() or p.is_symlink() for p in (UNIT,BIN,LIB)), '目标路径已存在，拒绝覆盖。')
+    need(not shutil.which('tsux'), '系统已有同名 tsux 命令，停止安装')
+    units = run('systemctl','list-unit-files','--no-legend','--no-pager','tsubasa-x@*.service',allowed=(0,1))
+    need(not units.stdout.strip() and not units.stderr.strip(), '存在同名 systemd 服务或无法核实，停止安装')
+    need(not records() and not list(BASE.glob('*.toml')), '已有配置，拒绝接管')
+    binary = download(arch, args.archive)
+    host = hostname((args.host or input('服务器公网 IPv4 或域名（不带端口）：')).strip())
+    print('仅管理 Tsubasa-X 创建的线路，不接管原有服务。自动放行指定 UDP 端口，临时开启 IPv4 转发并为隧道添加 NAT。')
+    print('仅供可信设备使用；各实例不是租户安全隔离。原有服务如使用独立防火墙，请先在测试机验证。')
+    print('本版为待 Linux 实机验收的 RC，仅限有权使用的非商业环境。')
+    if not args.accept_rc:
+        need(confirm('确认在测试 VPS 安装候选版？'), '已取消')
+    source = Path(__file__).read_bytes()
+    created = []
+    try:
+        BIN.parent.mkdir(mode=0o755,exist_ok=True)
+        CORE.parent.mkdir(parents=True, mode=0o700)
+        for p, data, mode in ((CORE,binary,0o755),(BIN,source,0o755),(UNIT,SERVICE,0o644)):
+            atomic(p,data,mode)
+            created.append(p)
+            if p == CORE:
+                need(f'tsubasa-tun {CORE_VERSION} (wire protocol 1;' in output(CORE,'-version'), '核心版本或 Wire Protocol 不符')
+                help_text = run(CORE,'-h')
+                flags = set(re.findall(r'(?m)^\s+-(\S+)', help_text.stdout+'\n'+help_text.stderr))
+                required = {'mode','config','listen','tun','tun-addr','streams','gateway','fec','obfs','cc','password','max-rate','transport'}
+                need(required <= flags, '核心缺少参数：'+', '.join(sorted(required-flags)))
+        run('systemctl','daemon-reload')
+        write_json(marker, {'version':VERSION,'core':CORE_VERSION,'arch':arch,'host':host})
+    except (Exception, KeyboardInterrupt):
+        for p in reversed(created):
+            p.unlink(missing_ok=True)
+        for folder in (CORE.parent,LIB):
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        run('systemctl','daemon-reload')
+        raise
+    print('安装完成。以后输入 tsux 管理；本机规则不代替云安全组。')
+    if args.bbr or (not args.install_only and not args.accept_rc and confirm('检测并仅在确认 BBRv3 时自动启用（系统级）？')):
+        try:
+            bbr('auto')
+        except Exception as e:
+            print(f'网络优化未完成：{e}')
+    if not args.install_only and (args.name or not args.accept_rc):
+        add(args)
+
+
+# Network rules are owned by a single systemd instance. Never flush a chain.
+def wan():
+    routes4 = json.loads(output('ip','-j','-4','route','show','default'))
+    devs = {r.get('dev') for r in routes4}
+    need(len(devs) == 1, '需要唯一的默认 IPv4 出口网卡')
+    dev = devs.pop()
+    need(isinstance(dev,str) and re.fullmatch(r'[\w.:\-]{1,15}', dev) and not dev.startswith('tsux'), '默认出口无效')
+    return dev
+
+
+def firewall_check():
+    for unit in ('firewalld','nftables'):
+        if run('systemctl','is-active','--quiet',unit,allowed=(0,3,4)).returncode == 0:
+            raise Error(f'{unit} 正在管理规则，首版不覆盖该环境。不要为安装而关闭防火墙。')
+    if shutil.which('nft'):
+        rules = json.loads(output('nft','-j','list','ruleset'))['nftables']
+        for row in rules:
+            chain = row.get('chain', {})
+            if chain.get('family') in ('ip','inet') and chain.get('hook') in ('input','forward','postrouting'):
+                need(chain.get('family') == 'ip' and (chain.get('table'),chain.get('name')) in
+                     (('filter','INPUT'),('filter','FORWARD'),('nat','POSTROUTING')) and
+                     'nf_tables' in output('iptables','--version'), '检测到独立 nftables 或混合规则，拒绝自动修改')
+    for table,chain in [('filter','INPUT'),('filter','FORWARD'),('nat','POSTROUTING')]:
+        output('iptables','-w','5','-t',table,'-S',chain)
+
+
+def rule_specs(d, dev):
+    i = d['id']
+    iface = interface(i)
+    src = str(network(i)[2]) + '/32'
+    tag = ['-m','comment','--comment','tsubasa-x:'+i]
+    return [
+        ('filter','FORWARD',['-i',iface,'-o',dev,'-s',src,*tag,'-j','ACCEPT']),
+        ('filter','FORWARD',['-i',dev,'-o',iface,'-d',src,'-m','conntrack','--ctstate','ESTABLISHED,RELATED',*tag,'-j','ACCEPT']),
+        ('nat','POSTROUTING',['-s',src,'-o',dev,*tag,'-j','MASQUERADE']),
+        ('filter','INPUT',['-i',dev,'-p','udp','--dport',d['ports'].replace('-',':'),*tag,'-j','ACCEPT']),
+    ]
+
+
+def ipt(spec, op):
+    table, chain, rest = spec
+    result = run('iptables','-w','5','-t',table,op,chain,*rest,allowed=(0,1) if op == '-C' else (0,))
+    if result.returncode and result.stderr and 'Bad rule' not in result.stderr:
+        raise Error('规则查询失败：'+result.stderr[:300])
+    return result.returncode == 0
+
+
+def rules_path(i):
+    return BASE / (ident(i)+'.rules')
+
+
+def load_rules(i):
+    state = read_json(rules_path(i))
+    dev = state['dev']
+    need(isinstance(dev,str) and re.fullmatch(r'[\w.:\-]{1,15}',dev), '无法识别原网卡')
+    return rule_specs(dict(id=i,ports=port_text(ports(state['ports']))),dev)
+
+
+def net_down(i):
+    if not rules_path(i).exists():
+        return
+    for spec in reversed(load_rules(i)):
+        if ipt(spec,'-C'):
+            ipt(spec,'-D')
+            need(not ipt(spec,'-C'), '检测到重复规则，请核实防火墙状态')
+    rules_path(i).unlink()
+    restore_forwarding()
+
+
+def restore_forwarding():
+    # A volatile lease belongs to this boot only. Never turn off existing forwarding.
+    state = FORWARD_LEASE
+    if not state.exists() or any(BASE.glob('*.rules')):
+        return
+    need(state.read_text() == MARK, 'IPv4 转发记录有外部变更')
+    nat = output('iptables','-w','5','-t','nat','-S')
+    if any(s in nat for s in ('MASQUERADE','-j SNAT')):
+        print('检测到其他 NAT，保留 IPv4 转发，请管理员核实。',file=sys.stderr)
+    else:
+        run('sysctl','-w','net.ipv4.ip_forward=0')
+    state.unlink()
+
+
+def net_up(d):
+    i = d['id']
+    in_sync(d)
+    check_ports(ports(d['ports']), records(), i)
+    firewall_check()
+    dev = wan()
+    need(not (Path('/sys/class/net') / interface(i)).exists(), '网卡名称冲突')
+    need(not any(network(i).overlaps(net) for net in routes()), '隧道网段与本机路由冲突')
+    bind_check(ports(d['ports']))
+    net_down(i)
+    specs = rule_specs(d,dev)
+    need(not any(ipt(spec,'-C') for spec in specs), '检测到未登记的同名防火墙规则，拒绝接管')
+    write_json(rules_path(i), {'dev':dev,'ports':d['ports']})
+    try:
+        if output('sysctl','-n','net.ipv4.ip_forward') != '1':
+            atomic(FORWARD_LEASE, MARK)
+            run('sysctl','-w','net.ipv4.ip_forward=1')
+        for spec in specs:
+            ipt(spec,'-I')
+            need(ipt(spec,'-C'), '规则写入后回读失败')
+    except Exception:
+        net_down(i)
+        raise
+
+
+def firewall(action):
+    if action == 'fix':
+        firewall_check()
+    missing = []
+    for i in records():
+        if not running(i):
+            print(i, '存在残留规则，请执行 tsux stop '+i if rules_path(i).exists() else '未运行')
+            continue
+        need(rules_path(i).exists(), f'{i} 无防火墙记录，请重启线路')
+        specs = load_rules(i)
+        if action == 'fix':
+            need(specs == rule_specs(get(i),wan()), '出口或端口已变化，请重启线路')
+            for spec in specs:
+                if not ipt(spec,'-C'):
+                    ipt(spec,'-I')
+        ok = all(ipt(s,'-C') for s in specs)
+        print(i, '本机规则存在' if ok else '缺少规则', '· 云安全组未验证')
+        if not ok:
+            missing.append(i)
+    need(not missing, '请检查线路规则：'+', '.join(missing))
+
+
+TCP = 'net.ipv4.tcp_congestion_control'
+QUEUE = 'net.core.default_qdisc'
+
+
+def bbr_version():
+    path = Path('/sys/module/tcp_bbr/version')
+    if path.exists():
+        return path.read_text().strip()
+    return '未知'
+
+
+def set_sys(values):
+    for key in (QUEUE,TCP):
+        value = values[key]
+        need(re.fullmatch('[a-zA-Z0-9_-]{1,50}',value), '无法解析系统网络参数')
+        run('sysctl','-w',key+'='+value)
+        need(output('sysctl','-n',key) == value, f'{key} 回读失败')
+
+
+def bbr(action):
+    state = BASE / 'bbr.json'
+    current = {key:output('sysctl','-n',key) for key in (TCP,QUEUE)}
+    if action == 'status':
+        print(f"系统 TCP：{current[TCP]} · 默认队列：{current[QUEUE]} · BBR 模块版本：{bbr_version()}")
+        return
+    target = {TCP:'bbr',QUEUE:'fq'}
+    content = MARK + '\n' + ''.join(f'{k} = {v}\n' for k,v in target.items())
+    if action == 'restore':
+        need(state.exists() and BBR_CONF.is_file() and BBR_CONF.read_text() == content, '没有完整的托管 BBR 备份或文件被外部改动')
+        need(current == target, '系统参数已被外部改变，拒绝覆盖，请人工核对')
+        try:
+            set_sys(read_json(state))
+            BBR_CONF.unlink()
+        except Exception:
+            set_sys(current)
+            raise
+        state.unlink()
+        print('已还原网络参数')
+        return
+    if state.exists():
+        print('已有 BBR 备份。修改前请先检查当前状态，必要时 tsux bbr restore。')
+        return
+    need(not BBR_CONF.exists() and not BBR_CONF.is_symlink(), '发现非本工具管理的 sysctl 文件')
+    if shutil.which('modprobe'):
+        run('modprobe','tcp_bbr', allowed=(0,1))
+    version = bbr_version()
+    if 'bbr' not in output('sysctl','-n','net.ipv4.tcp_available_congestion_control').split():
+        print('内核未提供 BBR，跳过。不更换内核。')
+        return
+    if action == 'auto' and not re.fullmatch(r'3(?:\.\d+)*', version):
+        print(f'BBR 模块版本：{version}，不能确认 v3，未修改。若接受现有 BBR，执行 tsux bbr enable。')
+        return
+    if shutil.which('modprobe'):
+        run('modprobe','sch_fq',allowed=(0,1))
+    write_json(state,current)
+    try:
+        set_sys(target)
+        atomic(BBR_CONF,content,0o644)
+    except Exception:
+        set_sys(current)
+        state.unlink()
+        raise
+    print(f'系统 TCP 默认 bbr（模块版本：{version}），默认队列 fq；不替换已有网卡队列。')
+
+
+def backup():
+    folder = BASE / 'backups'
+    folder.mkdir(mode=0o700,exist_ok=True)
+    file = folder / (time.strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3)+'.json')
+    items = [{'line':d,'online':running(i),'boot':enabled(i)} for i,d in records().items()]
+    write_json(file, {'format':1,'core':CORE_VERSION,'items':items})
+    print(f'已备份全部线路（含密钥，勿公开）：{file}')
+    return file
+
+
+def restore(file):
+    data = read_json(Path(file))
+    need(data['format'] == 1 and data['core'] == CORE_VERSION and isinstance(data['items'],list), '备份版本不匹配')
+    lines = records()
+    pending = []
+    for item in data['items']:
+        d = validate(item['line'])
+        need(type(item['online']) is bool and type(item['boot']) is bool, '备份状态无效')
+        if lines.get(d['id']) == d:
+            continue
+        need(d['id'] not in lines and all(x['name']!=d['name'] for x in lines.values()), '已有同名或同 ID 的不同线路，拒绝覆盖')
+        check_ports(ports(d['ports']),lines)
+        lines[d['id']] = d
+        pending.append(item)
+    if not pending:
+        print('无需恢复，现有线路保持原状')
+        return
+    need(confirm(f'恢复 {len(pending)} 条缺失线路并按备份启停？'), '已取消')
+    added = []
+    try:
+        for item in pending:
+            change(item['line'], online=item['online'],boot=item['boot'])
+            added.append(item['line']['id'])
+    except (Exception,KeyboardInterrupt):
+        for i in reversed(added):
+            remove(i)
+        raise
+    print('已恢复：', ', '.join(added))
+
+
+def confirm(text):
+    return input(text+' [y/N] ').strip().lower() in ('y','yes')
+
+
+def add(args):
+    name = args.name or input('线路备注：').strip()
+    default = read_json(BASE / 'installed.json')['host']
+    spec = args.port if args.port is not None else ('' if args.name else input('UDP 单端口或端口段 [回车随机分配 8 个]：').strip())
+    d = new_line(name, args.host or default, spec, args.rate, not args.no_fec)
+    change(d)
+    print(f"✓ 线路 {d['id']} {d['name']} 已启动，请确认云安全组放行 UDP {d['ports']}。")
+    print(f"导出完整配置：tsux config {d['id']}   分享链接：tsux link {d['id']}")
+
+
+def edit(d):
+    next_d = copy.copy(d)
+    for key,label in [('name','备注'),('host','服务器地址'),('ports','UDP 端口'),('mbps','Streams 下行上限 Mbps，0 不限制')]:
+        text = input(f'{label} [{d[key]}]：').strip()
+        if text:
+            next_d[key] = int(text) if key == 'mbps' else text
+    fec = input(f"FEC [{'on' if d['fec'] else 'off'}] (on/off)：").strip().lower()
+    need(fec in ('','on','off'), 'FEC 必须为 on 或 off')
+    if fec:
+        next_d['fec'] = fec == 'on'
+    validate(next_d)
+    if next_d != d and confirm('保存更改？修改服务参数会重启正在运行的这条线路。'):
+        backup()
+        change(next_d,d)
+        print('已保存，请按需重新导出客户端配置。')
+
+
+def list_lines(as_json=False):
+    rows = []
+    for i,d in records().items():
+        state = run('systemctl','is-active',service(i),allowed=(0,3,4)).stdout.strip()
+        rows.append({**{k:v for k,v in d.items() if k!='key'}, 'state':state,'boot':enabled(i)})
+    if as_json:
+        print(json.dumps(rows,ensure_ascii=False))
+        return
+    print(f'\n  TSUBASA-X  {VERSION}   /   Core {CORE_VERSION}   /   {len(rows)} 条线路')
+    print('  ID   状态           UDP 端口      自启   FEC   限速(M)   备注')
+    for x in rows:
+        print(f"  {x['id']:<4} {x['state']:<14} {x['ports']:<13} {'ON' if x['boot'] else 'OFF':<6} {'ON' if x['fec'] else 'OFF':<5} {x['mbps'] or '-':<9} {x['name']}")
+    if not rows:
+        print('  暂无线。输入 tsux add 创建第一条线路。')
+
+
+def uninstall():
+    need(not records() and not list(BASE.glob('*.rules')), '请先备份并逐条删除线路，再卸载管理器')
+    need(not (BASE/'bbr.json').exists(), '请先 tsux bbr restore')
+    need(UNIT.read_text()==SERVICE and BIN.read_bytes().startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI'), '文件有外部变化，停止卸载')
+    need(confirm('卸载 Tsubasa-X 与托管核心？备份目录仍保留。'), '已取消')
+    UNIT.unlink()
+    run('systemctl','daemon-reload')
+    CORE.unlink()
+    for folder in (CORE.parent,LIB):
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+    (BASE / 'installed.json').unlink()
+    BIN.unlink()
+    print(f'已卸载。备份仍在 {BASE}。')
+
+
+def dispatch(a):
+    cmd = a.cmd
+    if cmd == 'install':
+        return install(a)
+    need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
+    if cmd in ('list','status'):
+        return list_lines(a.json)
+    if cmd == 'add':
+        return add(a)
+    if cmd == 'firewall':
+        with lock('network',wait=True):
+            return firewall(a.action)
+    if cmd == 'bbr':
+        return bbr(a.action)
+    if cmd == 'backup':
+        return backup()
+    if cmd == 'restore':
+        return restore(a.file)
+    if cmd == 'uninstall':
+        return uninstall()
+    if cmd == 'doctor':
+        preflight()
+        print(output(CORE,'-version'), '· 默认出口',wan())
+        bbr('status')
+        firewall('check')
+        for d in records().values():
+            in_sync(d)
+            if running(d['id']):
+                healthy(d)
+        print('本地检查结束，未验证云安全组和客户端连通性。')
+        return
+    d = get(a.id)
+    i = d['id']
+    if cmd == 'edit':
+        edit(d)
+    elif cmd == 'del':
+        need(confirm(f"删除 {i} {d['name']} 并撤销该线路规则？"), '已取消')
+        backup()
+        remove(i)
+        print('已删除',i)
+    elif cmd == 'reset':
+        need(confirm('重置密码后旧客户端将无法连接，确认？'), '已取消')
+        backup()
+        change({**d,'key':secrets.token_hex(32)},d)
+        print('已重置，请重新导出完整配置。')
+    elif cmd in ('stop','restart','start'):
+        if cmd != 'start':
+            stop(i)
+        if cmd != 'stop':
+            start(d)
+        print('操作完成',i)
+    elif cmd in ('enable','disable'):
+        system(cmd,i)
+        print('已更新开机自启，不改变当前运行状态。')
+    elif cmd == 'config':
+        if a.out:
+            with Path(a.out).open('x',encoding='utf8') as f:
+                f.write(client(d))
+            print('已保存：',a.out)
+        else:
+            print(client(d),end='')
+    elif cmd in ('link','qr'):
+        print(f"注意：链接含密钥，不携带隧道地址 {network(i)[2]}/24 或 FEC={d['fec']}；优先用 tsux config {i}。",file=sys.stderr)
+        if cmd == 'link':
+            print(link(d))
+        else:
+            need(shutil.which('qrencode'), '请先安装 qrencode')
+            subprocess.run(['qrencode','-t','ANSIUTF8'],input=link(d),text=True,check=True)
+    elif cmd == 'info':
+        print(json.dumps({**{k:v for k,v in d.items() if k!='key'},'tun':interface(i),'client':str(network(i)[2])+'/24','running':running(i),'boot':enabled(i)},ensure_ascii=False,indent=2))
+    elif cmd == 'log':
+        subprocess.run(['journalctl','--no-pager','-u',service(i),'-n','60','-f'],check=True)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog='tsux',description='Tsubasa-X · 单机多线路管理，直接运行打开中文菜单')
+    p.add_argument('--version',action='version',version=VERSION+' / core '+CORE_VERSION)
+    sub = p.add_subparsers(dest='cmd')
+    for cmd in ('install','add'):
+        s = sub.add_parser(cmd)
+        s.add_argument('--host')
+        s.add_argument('--name')
+        s.add_argument('--port')
+        s.add_argument('--rate',type=int,default=0,help='Streams 下行上限 Mbps')
+        s.add_argument('--no-fec',action='store_true')
+        if cmd == 'install':
+            s.add_argument('--install-only',action='store_true')
+            s.add_argument('--accept-rc',action='store_true')
+            s.add_argument('--archive',help='使用本地官方压缩包，仍须通过固定摘要校验')
+            s.add_argument('--bbr',action='store_true',help='仅在确认 BBRv3 时启用系统级 bbr + fq')
+    for cmd in ('list','status'):
+        sub.add_parser(cmd).add_argument('--json',action='store_true')
+    for cmd in ('edit','del','reset','info','start','stop','restart','enable','disable','config','link','qr','log','_up','_down'):
+        s = sub.add_parser(cmd)
+        s.add_argument('id',type=ident)
+        if cmd == 'config':
+            s.add_argument('--out',help='以 0600 新建文件，不覆盖已有文件')
+    sub.add_parser('firewall').add_argument('action',choices=['check','fix'],nargs='?',default='check')
+    sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
+    sub.add_parser('restore').add_argument('file')
+    for cmd in ('doctor','backup','uninstall'):
+        sub.add_parser(cmd)
+    return p
+
+
+def execute(a):
+    if a.cmd in ('_up','_down'):
+        # The parent CLI may be waiting for systemctl; hooks must not take its lock.
+        need(os.getenv('INVOCATION_ID'), '内部命令仅供 systemd 调用')
+        with lock('network',wait=True):
+            return net_up(get(a.id)) if a.cmd=='_up' else net_down(a.id)
+    if a.cmd == 'log':
+        return dispatch(a)
+    with lock('manager'):
+        return dispatch(a)
+
+
+FAILURES = (Error, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError)
+
+
+def menu(p):
+    choices = {'1':'add','2':'info','3':'edit','4':'start','5':'stop','6':'restart','7':'config','8':'link','9':'qr',
+               '10':'log','11':'reset','12':'enable','13':'disable','14':'del','15':'doctor','16':'firewall fix',
+               '17':'bbr auto','18':'bbr restore','19':'backup','20':'restore','21':'uninstall'}
+    while True:
+        list_lines()
+        print('''
+  1 添加线路   2 详情       3 修改线路   4 启动       5 停止
+  6 重启       7 完整配置   8 分享链接   9 二维码    10 日志
+ 11 重置密码  12 开机启动  13 取消自启  14 删除      15 诊断
+ 16 修复规则  17 启用BBR3  18 撤销优化  19 备份      20 恢复
+ 21 卸载       0 退出''')
+        pick = input('请选择 [回车刷新]：').strip()
+        if pick=='0':
+            return
+        if pick not in choices:
+            continue
+        args = choices[pick].split()
+        if 2 <= int(pick) <= 14:
+            args.append(input('线路 ID：').strip())
+        if pick == '20':
+            args.append(input('备份文件路径：').strip())
+        if pick in ('7','8','9') and not confirm('即将显示私密配置，确认当前终端安全？'):
+            continue
+        if pick in ('17','18') and not confirm('确认修改系统级 TCP 和默认队列设置？'):
+            continue
+        try:
+            execute(p.parse_args(args))
+            if pick == '21':
+                return
+        except FAILURES as e:
+            print('操作未完成：',e)
+        except (KeyboardInterrupt,SystemExit):
+            print('已中断')
+
+
+def main():
+    p = parser()
+    a = p.parse_args()
+    need(sys.platform == 'linux' and os.geteuid()==0, '请在 Linux VPS 使用 sudo 或 root 运行')
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    os.environ['LC_ALL'] = 'C.UTF-8'
+    os.umask(0o077)
+    if a.cmd == 'install':
+        BASE.mkdir(mode=0o700,exist_ok=True)
+    need(BASE.is_dir() and not BASE.is_symlink() and BASE.stat().st_uid==0 and BASE.stat().st_mode & 0o077 == 0, '需要 root 私有的 /etc/tsubasa-x（0700）')
+    if a.cmd:
+        execute(a)
+    else:
+        menu(p)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except FAILURES as e:
+        sys.exit('Tsubasa-X：'+str(e))
+    except (EOFError,KeyboardInterrupt):
+        sys.exit('已取消。')
+TSUX_PY_END
+/usr/bin/python3 -I -B "$work/tsux.py" install "$@"
+}
+main "$@"

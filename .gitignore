@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.toml
+*.json
+*.zip
+*.tar.gz
+*.env
