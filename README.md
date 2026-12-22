@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 
 **旧配置里有「共用一个密码的出口」？** 那是 `exits`。yamabiko 会优先使用新的 `nodes`，所以请先备份，并在「服务器」里把想保留的旧出口也添加为独立节点，确认列表后再保存。节点换密码时更新原条目，不要重复添加同名节点。
 
-只追加链接的前提是：客户端使用网卡模式，全局保持 `tun-addr = "10.9.0.2/24"`、FEC 开启、TCP 走流、UDP 走包。链接本身不携带这些全局设置；旧 `10.90.x.x` 节点要先迁移，见下文。
+只追加链接的前提是：客户端使用网卡模式，全局保持 `tun-addr = "10.9.0.2/24"`、FEC 开启、TCP 走流、UDP 走包。链接本身不携带这些全局设置。
 
 ## 日常操作
 
@@ -120,21 +120,6 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa46
 
 每台新 VPS 都执行同一行安装命令，创建成功后把 `tbsx link` 的链接追加到同一个 yamabiko 配置即可，不需要为每个节点复制一份 TOML。
 
-## 从旧版升级
-
-原版 RC.2、RC.3、RC.4、RC.5 退出旧菜单后，在 VPS 的 root 终端执行：
-
-```sh
-wget -O- https://raw.githubusercontent.com/Drsakura/tsubasa-x/83d688ea62b9aa465ae06a205eba2bbb338b3fdf/install.sh | sh -s -- --update-ui
-```
-
-没有 wget 时把 `wget -O-` 换成 `curl -fsSL`。确认后只更新管理器，不下载核心、不重启线路。
-
-- 升级后主命令是 **`tbsx`**；旧命令 `tsux` 会保留为兼容别名，建议以后统一用 `tbsx`。
-- 已经使用 `10.9.0.2/24` 的统一节点：不需要迁移，直接 `tbsx link`。
-- 仍在使用旧 `10.90.N.2/24` 网段：通过不依赖该隧道的 SSH 连接执行 `tbsx migrate`（或菜单 1），确认后迁移到 `10.9.0.0/24`。密码、端口和自启状态保留，运行中的节点会短暂断开；迁移前仍可用菜单 7 导出旧配置。
-- 迁移后尚未修改节点时，可用 `tbsx migrate --rollback` 退回旧网段并使用旧客户端配置。
-
 ## 非交互安装与参数
 
 ```sh
@@ -153,7 +138,7 @@ tbsx
 - 这是给**可信设备**使用的单节点管理工具，不是多租户隔离或计费面板。每台 VPS 只能管理一个托管节点，即使节点已停止也不能再创建第二个。
 - 上游核心固定为 Tsubasa `301.01`，AMD64 / ARM64 校验值内置在脚本中；不查询 `latest`，不自动升级核心。实验性 `-cc` 保持关闭。
 - 管理器是 [PolyForm Noncommercial 1.0.0](https://github.com/AFK-in-RL/tsubasa/blob/v301.01/LICENSE) 生态中的非官方工具；仅用于自有或获授权的非商业网络，商业使用请遵守上游许可。
-- 当前验证情况：57 项离线回归测试通过；Alpine 3.25.1 虚拟机验证过多节点切换、旧网段迁移和回退；Windows GUI、真实公网 VPS、ARM64 和 systemd 真机仍需按 [CHECKLIST.md](CHECKLIST.md) 验收。
+- 当前验证情况：57 项离线回归测试通过；Alpine 3.25.1 虚拟机验证过多节点切换；Windows GUI、真实公网 VPS、ARM64 和 systemd 真机仍需按 [CHECKLIST.md](CHECKLIST.md) 验收。
 
 <details>
 <summary>技术细节与排查（需要时展开）</summary>
@@ -164,8 +149,6 @@ tbsx
 - **防火墙**：为避免上游网关重复管理转发，核心使用 `gateway=false`，由 systemd / OpenRC 钩子维护 IPv4 转发、NAT 和放行。规则带 `tsubasa-x:ID` 标记；停止、删除或启动失败时只清理对应规则，不清空链。启用 firewalld 或独立 nftables 服务时首版会拒绝自动修改；UFW 等工具重载后可用 `tbsx firewall check`，必要时 `tbsx firewall fix`。
 - **BBR**：`tbsx bbr auto` 只有在已加载的 `tcp_bbr` 模块报告版本 3 时才设置系统默认 TCP 为 `bbr`、默认队列为 `fq`；`tbsx bbr enable` 表示接受当前 BBR，不保证 v3；`tbsx bbr restore` 恢复原值。此项影响主机新 TCP 连接，不等于调整隧道 UDP 拥塞控制。
 - **配置与备份**：管理数据在 `/etc/tsubasa-x/`，限 root 读取；TOML 从线路记录生成，检测到外部修改时拒绝覆盖。备份包含节点密码，请妥善保管。删除或重置后旧密钥仍可能在历史备份中。
-- **旧命令兼容**：`/usr/local/bin/tsux` 保留为 `/usr/local/bin/tbsx` 的兼容入口，供已有 systemd / OpenRC 钩子使用；普通用户输入 `tbsx` 即可。卸载时会一并清理。
-
 </details>
 
 ## 维护者
