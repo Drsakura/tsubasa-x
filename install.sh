@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tsubasa-X | generated from build.py and tsux.py. No remote script loading.
+# Tsubasa-X | generated from build.py and tbsx.py. No remote script loading.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -7,7 +7,7 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 / RC.4 更新管理器，不动核心和线路。'
+    echo 'sh install.sh --update-ui   从旧版更新管理器（升级到 tbsx），不动核心和线路。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
@@ -16,13 +16,18 @@ fi
 if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
 if [ "${1:-}" = --update-ui ]; then
     [ "$#" = 1 ] && [ -t 0 ] || fail '菜单更新只能在交互式终端单独执行。'
-    [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ] || fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
+    if [ ! -f /etc/tsubasa-x/installed.json ] || { [ ! -x /usr/local/bin/tbsx ] && [ ! -x /usr/local/bin/tsux ]; }; then
+        fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
+    fi
     set -- update-ui
 else
 if [ "$#" -eq 0 ]; then
     [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
-    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tbsx ]; then
         echo '已安装，进入现有管理菜单（不会重装或升级）。'
+        exec /usr/local/bin/tbsx
+    elif [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+        echo '检测到旧版 tsux，进入现有管理菜单（不会自动升级）。'
         exec /usr/local/bin/tsux
     fi
 fi
@@ -63,8 +68,8 @@ set -- install "$@"
 fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
 work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
-trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' 0
-cat > "$work/tsux.py" <<'TSUX_PY_END'
+trap 'rm -f -- "$work/tbsx.py"; rmdir -- "$work"' 0
+cat > "$work/tbsx.py" <<'TBSX_PY_END'
 #!/usr/bin/python3 -I
 # Tsubasa-X managed CLI
 """Single-host manager for operator-owned Tsubasa instances. Python >= 3.10."""
@@ -93,10 +98,11 @@ import unicodedata
 from urllib.parse import quote
 from urllib.request import urlopen
 
-VERSION = '0.1.0-rc.5'
+VERSION = '0.1.0-rc.6'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
 RC4_SHA256 = '19c1e1174a26a2ef122ffb85444c51f549f9a8c9af07d599a7fc6283316e4746'
+RC5_SHA256 = '72992ae1225dd688a18d50cb69206e0a4d44c4d41ad68ba8fe28675b00240b48'
 PROFILE = 'tun-v1'
 STANDARD_NET = ipaddress.ip_network('10.9.0.0/24')
 ONE_ONLY = '每台 VPS 只管理一个节点。请用菜单 3 修改现有节点；要增加节点，请在另一台 VPS 安装。'
@@ -107,7 +113,10 @@ HASHES = {
 }
 BASE = Path('/etc/tsubasa-x')
 LIB = Path('/usr/local/lib/tsubasa-x')
-BIN = Path('/usr/local/bin/tsux')
+# `tbsx` is the command users type. Keep a small compatibility wrapper at
+# `/usr/local/bin/tsux`: existing systemd/OpenRC hooks already point there.
+BIN = Path('/usr/local/bin/tbsx')
+LEGACY_BIN = Path('/usr/local/bin/tsux')
 UNIT = Path('/etc/systemd/system/tsubasa-x@.service')
 CORE = LIB / CORE_VERSION / 'tsubasa-tun'
 BBR_CONF = Path('/etc/sysctl.d/99-tsubasa-x-bbr.conf')
@@ -161,7 +170,7 @@ def need(condition, message):
 
 def terminal():
     return (sys.stdout.isatty() and sys.stdin.isatty() and os.getenv('TERM','dumb') not in ('','dumb')
-            and not os.getenv('TSUX_PLAIN'))
+            and not (os.getenv('TBSX_PLAIN') or os.getenv('TSUX_PLAIN')))
 
 
 def paint(s, code='1;36'):
@@ -193,7 +202,7 @@ def heading(title):
 @contextlib.contextmanager
 def working(label):
     """Only animate real waits. Never run across input(), logs or machine output."""
-    if not terminal() or os.getenv('TSUX_NO_ANIMATION'):
+    if not terminal() or (os.getenv('TBSX_NO_ANIMATION') or os.getenv('TSUX_NO_ANIMATION')):
         yield
         return
     done = threading.Event()
@@ -407,17 +416,17 @@ start_pre() {{
     [ -c /dev/net/tun ] || modprobe tun || return 1
     checkpath -d -m 0700 -o root:root "{LOG_DIR}" || return 1
     checkpath -f -m 0600 -o root:root "$output_log" || return 1
-    {BIN} _up {i}
+    {LEGACY_BIN} _up {i}
 }}
 
 start() {{
     default_start && return 0
-    {BIN} _down {i}
+    {LEGACY_BIN} _down {i}
     return 1
 }}
 
 stop_post() {{
-    {BIN} _down {i}
+    {LEGACY_BIN} _down {i}
 }}
 '''
 
@@ -504,7 +513,7 @@ udp = false
 
 def link(d):
     validate(d)
-    need(d.get('profile') == PROFILE, '旧网段不能直接混入新节点，请先执行 tsux migrate，或用菜单 7 导出原配置。')
+    need(d.get('profile') == PROFILE, '旧网段不能直接混入新节点，请先执行 tbsx migrate，或用菜单 7 导出原配置。')
     return f"tsubasa://{d['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(node_name(d), safe='')}"
 
 
@@ -773,21 +782,38 @@ def ask_host():
             print('格式不对，请输入单个 IPv4 或域名，例如 hk.example.org。')
 
 
+def alias_script():
+    """Stable hook path for old units; users should type `tbsx`."""
+    return f'#!/bin/sh\n# Tsubasa-X compatibility alias; use tbsx.\nexec "{BIN}" "$@"\n'
+
+
+def installed_command():
+    """Return the managed executable, accepting the RC.5 `tsux` install."""
+    if BIN.is_file() and not BIN.is_symlink():
+        return BIN
+    if LEGACY_BIN.is_file() and not LEGACY_BIN.is_symlink():
+        return LEGACY_BIN
+    return None
+
+
 def update_ui():
     marker = BASE / 'installed.json'
-    need(marker.is_file() and not marker.is_symlink() and BIN.is_file() and not BIN.is_symlink(),
+    need(marker.is_file() and not marker.is_symlink() and installed_command() is not None,
          '缺少受管理的安装记录或命令，不执行更新。')
     meta = read_json(marker)
-    old = BIN.read_bytes()
+    old_path = installed_command()
+    old = old_path.read_bytes()
     new = Path(__file__).read_bytes()
     need(meta.get('core') == CORE_VERSION and CORE.is_file(), '核心版本不符或核心文件缺失，已停止。')
-    if meta.get('version') == VERSION and new == old:
+    alias_ok = (LEGACY_BIN.is_file() and not LEGACY_BIN.is_symlink()
+                and LEGACY_BIN.read_bytes() == alias_script().encode())
+    if meta.get('version') == VERSION and new == old and old_path == BIN and alias_ok:
         print('  已是当前版本，未修改。')
         return
     expected = {'0.1.0-rc.2':RC2_SHA256,'0.1.0-rc.3':RC3_SHA256,
-                '0.1.0-rc.4':RC4_SHA256}.get(meta.get('version'))
-    need(expected and hashlib.sha256(old).hexdigest()==expected,
-         '仅支持原版 RC.2 / RC.3 / RC.4。管理器版本不同或文件被修改，未覆盖。')
+                '0.1.0-rc.4':RC4_SHA256,'0.1.0-rc.5':RC5_SHA256}.get(meta.get('version'))
+    need(expected and hmac.compare_digest(hashlib.sha256(old).hexdigest(), expected),
+         '仅支持原版 RC.2 / RC.3 / RC.4 / RC.5。管理器版本不同或文件被修改，未覆盖。')
     lines = records()
     need(len(lines)<=1, '检测到多个旧实例。保留当前版本和所有线路；请先在旧管理器自行整理到单节点。')
     for d in lines.values():
@@ -797,19 +823,30 @@ def update_ui():
     need(meta.get('init') == ('openrc' if OPENRC else 'systemd'), '服务管理方式发生变化，停止更新。')
     heading('Tsubasa-X   /   更新单节点管理器')
     print(f'  {meta["version"]}  →  {VERSION}   ·   核心 {CORE_VERSION} 不变')
-    print('  仅更新 tsux 和版本记录，不改线路、不重启服务。\n')
+    print('  仅更新 tbsx 和版本记录，不改线路、不重启服务。\n')
     need(confirm('备份旧版并更新管理器？',default=True), '已取消，旧版继续可用。')
     with working('备份并校验管理器'):
         folder = BASE/'backups'/('rc'+meta['version'][-1]+'-manager')
         folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-        atomic(folder/'tsux',old,0o700)
+        backup_name = 'tbsx' if old_path == BIN else 'tsux'
+        atomic(folder/backup_name,old,0o700)
         atomic(folder/'installed.json',marker.read_bytes())
+        legacy_before = LEGACY_BIN.read_bytes() if LEGACY_BIN.is_file() and not LEGACY_BIN.is_symlink() else None
         try:
             atomic(BIN,new,0o755)
+            atomic(LEGACY_BIN,alias_script(),0o755)
             need(output(BIN,'--version') == f'{VERSION} / core {CORE_VERSION}', '新版自检失败')
             write_json(marker,{**meta,'version':VERSION})
         except (Exception,KeyboardInterrupt):
-            atomic(BIN,old,0o755)
+            if old_path == BIN:
+                atomic(BIN,old,0o755)
+                if legacy_before is None:
+                    LEGACY_BIN.unlink(missing_ok=True)
+                else:
+                    atomic(LEGACY_BIN,legacy_before,0o755)
+            else:
+                BIN.unlink(missing_ok=True)
+                atomic(LEGACY_BIN,old,0o755)
             atomic(marker,(folder/'installed.json').read_bytes())
             raise
     print(paint('  ✓ 菜单已更新，线路未重启。','32'))
@@ -827,12 +864,13 @@ def install(args):
     need(arch, '仅提供 Linux amd64 和 arm64')
     marker = BASE / 'installed.json'
     if marker.exists():
-        need(read_json(marker).get('version') == VERSION and CORE.exists() and BIN.exists() and (OPENRC or UNIT.exists()), '已有其他版本或安装不完整，停止覆盖')
-        print('当前版本已安装，保留所有线路。运行 tsux 进入菜单。')
+        need(read_json(marker).get('version') == VERSION and CORE.exists() and BIN.exists() and LEGACY_BIN.exists() and (OPENRC or UNIT.exists()), '已有其他版本或安装不完整，停止覆盖')
+        print('当前版本已安装，保留所有线路。运行 tbsx 进入菜单。')
         return
-    targets = (BIN,LIB) if OPENRC else (UNIT,BIN,LIB)
+    targets = (BIN,LEGACY_BIN,LIB) if OPENRC else (UNIT,BIN,LEGACY_BIN,LIB)
     need(not any(p.exists() or p.is_symlink() for p in targets), '目标路径已存在，拒绝覆盖。')
-    need(not shutil.which('tsux'), '系统已有同名 tsux 命令，停止安装')
+    need(not shutil.which('tbsx'), '系统已有同名 tbsx 命令，停止安装')
+    need(not shutil.which('tsux'), '系统已有同名 tsux 兼容命令，停止安装')
     if OPENRC:
         need(not any(INIT_DIR.glob('tsubasa-x-*')), '存在同名 OpenRC 服务，停止安装')
     else:
@@ -855,7 +893,7 @@ def install(args):
     try:
         BIN.parent.mkdir(mode=0o755,exist_ok=True)
         CORE.parent.mkdir(parents=True, mode=0o700)
-        files = [(CORE,binary,0o755),(BIN,source,0o755)]
+        files = [(CORE,binary,0o755),(BIN,source,0o755),(LEGACY_BIN,alias_script(),0o755)]
         if not OPENRC:
             files.append((UNIT,SERVICE,0o644))
         for p, data, mode in files:
@@ -879,7 +917,7 @@ def install(args):
         if not OPENRC:
             run('systemctl','daemon-reload')
         raise
-    print(paint('  ✓ 安装完成','32')+'   管理命令：tsux')
+    print(paint('  ✓ 安装完成','32')+'   管理命令：tbsx')
     if args.bbr or (not args.install_only and not args.accept_rc and confirm('检查 BBRv3 支持情况（只读）？',default=True)):
         try:
             if args.bbr:
@@ -893,7 +931,7 @@ def install(args):
         try:
             d = add(args)
         except FAILURES as e:
-            raise Error(f'{e}。管理器已安装，输入 tsux 重新添加，无需重装。') from e
+            raise Error(f'{e}。管理器已安装，输入 tbsx 重新添加，无需重装。') from e
         if not args.accept_rc:
             if interactive_tty():
                 # Keep the setup summary in scrollback, not the credentials.
@@ -1027,7 +1065,7 @@ def firewall(action):
     missing = []
     for i in records():
         if not running(i):
-            print(i, '存在残留规则，请执行 tsux stop '+i if rules_path(i).exists() else '未运行')
+            print(i, '存在残留规则，请执行 tbsx stop '+i if rules_path(i).exists() else '未运行')
             continue
         need(rules_path(i).exists(), f'{i} 无防火墙记录，请重启线路')
         specs = load_rules(i)
@@ -1063,7 +1101,7 @@ def check_bbr():
     print(f'\n  当前 TCP   {current}     BBR 模块版本   {version}')
     if 'bbr' not in available or not re.fullmatch(r'3(?:\.\d+)*',version):
         print('  未确认支持 BBRv3，保持原设置。此项不影响线路启动。')
-        print('  若接受系统自带的 BBR，可单独执行 tsux bbr enable。')
+        print('  若接受系统自带的 BBR，可单独执行 tbsx bbr enable。')
     elif current == 'bbr':
         print('  已在使用 BBRv3，无需更改。')
     elif confirm('启用 BBRv3 + FQ？这会修改全机 TCP 和默认队列。'):
@@ -1101,7 +1139,7 @@ def bbr(action):
         print('已还原网络参数')
         return
     if state.exists():
-        print('已有 BBR 备份。修改前请先检查当前状态，必要时 tsux bbr restore。')
+        print('已有 BBR 备份。修改前请先检查当前状态，必要时 tbsx bbr restore。')
         return
     need(not BBR_CONF.exists() and not BBR_CONF.is_symlink(), '发现非本工具管理的 sysctl 文件')
     if shutil.which('modprobe'):
@@ -1111,7 +1149,7 @@ def bbr(action):
         print('内核未提供 BBR，跳过。不更换内核。')
         return
     if action == 'auto' and not re.fullmatch(r'3(?:\.\d+)*', version):
-        print(f'BBR 模块版本：{version}，不能确认 v3，未修改。若接受现有 BBR，执行 tsux bbr enable。')
+        print(f'BBR 模块版本：{version}，不能确认 v3，未修改。若接受现有 BBR，执行 tbsx bbr enable。')
         return
     if shutil.which('modprobe'):
         run('modprobe','sch_fq',allowed=(0,1))
@@ -1200,7 +1238,7 @@ def migrate(rollback=False):
         path.unlink()
         print('  已恢复原网段，请使用原客户端配置。')
     else:
-        print('  迁移完成。追加节点选 8，首次配置选 7。回退：tsux migrate --rollback')
+        print('  迁移完成。追加节点选 8，首次配置选 7。回退：tbsx migrate --rollback')
         return target
 
 
@@ -1214,7 +1252,7 @@ def add(args):
         change(d)
     print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
-    print('  追加节点：tsux link    首次配置：tsux config')
+    print('  追加节点：tbsx link    首次配置：tbsx config')
     return d
 
 
@@ -1311,8 +1349,12 @@ def details(d):
 
 def uninstall():
     need(not records() and not list(BASE.glob('*.rules')), '请先备份并逐条删除线路，再卸载管理器')
-    need(not (BASE/'bbr.json').exists(), '请先 tsux bbr restore')
-    need((OPENRC or UNIT.read_text()==SERVICE) and BIN.read_bytes().startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI'), '文件有外部变化，停止卸载')
+    need(not (BASE/'bbr.json').exists(), '请先 tbsx bbr restore')
+    need((OPENRC or UNIT.read_text()==SERVICE) and BIN.is_file() and not BIN.is_symlink()
+         and BIN.read_bytes().startswith(b'#!/usr/bin/python3 -I\n# Tsubasa-X managed CLI'), '文件有外部变化，停止卸载')
+    if LEGACY_BIN.exists():
+        need(LEGACY_BIN.is_file() and not LEGACY_BIN.is_symlink()
+             and LEGACY_BIN.read_bytes() == alias_script().encode(), '兼容命令入口有变化，停止卸载')
     if OPENRC:
         need(not any(INIT_DIR.glob('tsubasa-x-*')), '仍有 OpenRC 服务文件，请先核实')
     need(confirm('卸载 Tsubasa-X 与托管核心？备份目录仍保留。'), '已取消')
@@ -1325,6 +1367,8 @@ def uninstall():
             folder.rmdir()
     (BASE / 'installed.json').unlink()
     BIN.unlink()
+    if LEGACY_BIN.exists():
+        LEGACY_BIN.unlink()
     print(f'已卸载。备份仍在 {BASE}。')
 
 
@@ -1345,7 +1389,7 @@ def show_export(d, kind, *, guided=False):
         if kind == 'link':
             print('  只复制下方 tsubasa:// 开头的整行，不要复制提示文字。\n')
     else:
-        print('含密码，仅用于网卡模式 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tsux config。',file=sys.stderr)
+        print('含密码，仅用于网卡模式 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tbsx config。',file=sys.stderr)
     if kind == 'link':
         print(uri)
         if guided:
@@ -1412,7 +1456,7 @@ def dispatch(a):
         lines = records()
         need(len(lines)==1, '请刷新菜单后重试。')
         d = next(iter(lines.values()))
-        need(d.get('profile')==PROFILE,'请先执行 tsux migrate。')
+        need(d.get('profile')==PROFILE,'请先执行 tbsx migrate。')
         print('  已有统一配置：粘贴链接，点「添加」后再点「保存」。')
         print('  旧 exits 需先转为 nodes。第一次使用请选完整 TOML。')
         return quick_export(d)
@@ -1442,7 +1486,7 @@ def dispatch(a):
         return
     if a.id is None:
         lines = records()
-        need(len(lines)==1, '未找到唯一节点，请先执行 tsux list。')
+        need(len(lines)==1, '未找到唯一节点，请先执行 tbsx list。')
         d = next(iter(lines.values()))
     else:
         d = get(a.id)
@@ -1489,7 +1533,7 @@ def dispatch(a):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog='tsux',description='Tsubasa-X · 一机一节点，直接运行打开中文菜单')
+    p = argparse.ArgumentParser(prog='tbsx',description='土拨鼠X（Tsubasa-X）· 一机一节点，直接运行打开中文菜单')
     p.add_argument('--version',action='version',version=VERSION+' / core '+CORE_VERSION)
     sub = p.add_subparsers(dest='cmd')
     for cmd in ('install','add'):
@@ -1615,7 +1659,7 @@ def dashboard(rows,w,h,page,expanded):
 def draw_dashboard(text,first):
     # A short one-time reveal on interactive SSH terminals. No artificial progress.
     redraw()
-    if not first or not terminal() or os.getenv('TSUX_NO_ANIMATION'):
+    if not first or not terminal() or (os.getenv('TBSX_NO_ANIMATION') or os.getenv('TSUX_NO_ANIMATION')):
         print(text)
         return
     for line in text.splitlines():
@@ -1722,9 +1766,9 @@ if __name__ == '__main__':
         sys.exit('Tsubasa-X：'+str(e))
     except (EOFError,KeyboardInterrupt):
         sys.exit('已取消。')
-TSUX_PY_END
-/usr/bin/python3 -I -B "$work/tsux.py" "$@"
-if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
+TBSX_PY_END
+/usr/bin/python3 -I -B "$work/tbsx.py" "$@"
+if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tbsx; fi
 # stdin now points at the terminal; never read the next keystrokes as shell code.
 exit 0
 }

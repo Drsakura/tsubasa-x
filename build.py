@@ -5,7 +5,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 HEADER = '''#!/bin/sh
-# Tsubasa-X | generated from build.py and tsux.py. No remote script loading.
+# Tsubasa-X | generated from build.py and tbsx.py. No remote script loading.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -13,7 +13,7 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 / RC.4 更新管理器，不动核心和线路。'
+    echo 'sh install.sh --update-ui   从旧版更新管理器（升级到 tbsx），不动核心和线路。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
@@ -22,13 +22,18 @@ fi
 if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
 if [ "${1:-}" = --update-ui ]; then
     [ "$#" = 1 ] && [ -t 0 ] || fail '菜单更新只能在交互式终端单独执行。'
-    [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ] || fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
+    if [ ! -f /etc/tsubasa-x/installed.json ] || { [ ! -x /usr/local/bin/tbsx ] && [ ! -x /usr/local/bin/tsux ]; }; then
+        fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
+    fi
     set -- update-ui
 else
 if [ "$#" -eq 0 ]; then
     [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
-    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+    if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tbsx ]; then
         echo '已安装，进入现有管理菜单（不会重装或升级）。'
+        exec /usr/local/bin/tbsx
+    elif [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
+        echo '检测到旧版 tsux，进入现有管理菜单（不会自动升级）。'
         exec /usr/local/bin/tsux
     fi
 fi
@@ -69,12 +74,12 @@ set -- install "$@"
 fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'
 work=$(mktemp -d /tmp/tsubasa-x.XXXXXXXXXX)
-trap 'rm -f -- "$work/tsux.py"; rmdir -- "$work"' 0
-cat > "$work/tsux.py" <<'TSUX_PY_END'
+trap 'rm -f -- "$work/tbsx.py"; rmdir -- "$work"' 0
+cat > "$work/tbsx.py" <<'TBSX_PY_END'
 '''
-FOOTER = '''TSUX_PY_END
-/usr/bin/python3 -I -B "$work/tsux.py" "$@"
-if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tsux; fi
+FOOTER = '''TBSX_PY_END
+/usr/bin/python3 -I -B "$work/tbsx.py" "$@"
+if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tbsx; fi
 # stdin now points at the terminal; never read the next keystrokes as shell code.
 exit 0
 }
@@ -83,14 +88,14 @@ main "$@"
 
 
 def build():
-    source = (ROOT/'tsux.py').read_text(encoding='utf8').rstrip()+'\n'
-    assert '\nTSUX_PY_END\n' not in source
+    source = (ROOT/'tbsx.py').read_text(encoding='utf8').rstrip()+'\n'
+    assert '\nTBSX_PY_END\n' not in source
     data = (HEADER + source + FOOTER).encode()
     (ROOT/'install.sh').write_bytes(data)
     (ROOT/'install.sh').chmod(0o755)
     print('install.sh SHA256:',hashlib.sha256(data).hexdigest())
     with zipfile.ZipFile(ROOT/'tsubasa-x-rc.zip','w',zipfile.ZIP_DEFLATED) as bundle:
-        for name in ('install.sh','tsux.py','build.py','test_tsux.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
+        for name in ('install.sh','tbsx.py','build.py','test_tbsx.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
             bundle.write(ROOT/name, 'tsubasa-x/'+name)
 
 

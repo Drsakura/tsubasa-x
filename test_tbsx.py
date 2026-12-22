@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from urllib.parse import urlsplit, unquote
 from unittest.mock import patch
-import tsux as t
-from tsux import confirm as real_confirm
+import tbsx as t
+from tbsx import confirm as real_confirm
 
 
 def line(i='01', port='15300-15307'):
@@ -32,7 +32,7 @@ class Tests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         folder = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.folder = folder
-        self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',OPENRC=False,
+        self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',LEGACY_BIN=folder/'bin-legacy',OPENRC=False,
             INIT_DIR=folder/'init.d', RUNLEVEL=folder/'default', LOG_DIR=folder/'logs',
             CORE=folder/'lib'/'301.01'/'core',UNIT=folder/'service',
             BBR_CONF=folder/'bbr.conf',FORWARD_LEASE=folder/'lease'))
@@ -86,7 +86,7 @@ class Tests(unittest.TestCase):
         self.assertGreaterEqual(ui.count('\x1b[H\x1b[2J'),4)
 
     def test_spinner_stops_and_plain_mode(self):
-        with patch.object(t,'terminal',return_value=True),patch.dict(os.environ,{'TSUX_NO_ANIMATION':''}):
+        with patch.object(t,'terminal',return_value=True),patch.dict(os.environ,{'TBSX_NO_ANIMATION':''}):
             with self.assertRaises(KeyboardInterrupt):
                 with t.working('正在启动'):
                     t.time.sleep(.32)
@@ -125,19 +125,21 @@ class Tests(unittest.TestCase):
         meta=dict(version='0.1.0-rc.2',core=t.CORE_VERSION,init='systemd',host='hk.example.org')
         t.write_json(marker,meta); t.persist(legacy())
         t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'official core')
-        t.BIN.write_bytes(b'old'); digest=hashlib.sha256(t.BIN.read_bytes()).hexdigest()
+        t.LEGACY_BIN.write_bytes(b'old'); digest=hashlib.sha256(t.LEGACY_BIN.read_bytes()).hexdigest()
         original={f:f.read_bytes() for f in [t.CORE,t.BASE/'01.toml',t.BASE/'01.json']}
         self.assertRaises(t.Error,t.update_ui)
         with patch.object(t,'RC2_SHA256',digest),patch.object(t,'output',return_value='not expected') as check:
             self.assertRaises(t.Error,t.update_ui)
             self.assertEqual(t.read_json(marker),meta)
-            self.assertEqual(t.BIN.read_bytes(),b'old')
+            self.assertEqual(t.LEGACY_BIN.read_bytes(),b'old')
+            self.assertFalse(t.BIN.exists())
             check.return_value=f'{t.VERSION} / core {t.CORE_VERSION}'
             t.update_ui(); t.update_ui()
             self.assertEqual(check.call_count,2)
             self.assertEqual(t.read_json(marker),{**meta,'version':t.VERSION})
             self.assertEqual((t.BASE/'backups/rc2-manager/tsux').read_bytes(),b'old')
             self.assertEqual(t.BIN.read_bytes(),Path(t.__file__).read_bytes())
+            self.assertEqual(t.LEGACY_BIN.read_bytes(),t.alias_script().encode())
         self.assertTrue(all(p.read_bytes()==v for p,v in original.items()))
 
     def test_suggest_host_uses_local_only(self):
@@ -151,7 +153,7 @@ class Tests(unittest.TestCase):
         marker=t.BASE/'installed.json'
         t.write_json(marker,dict(version='0.1.0-rc.4',core=t.CORE_VERSION,init='systemd'))
         t.persist(line()); t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'core')
-        t.BIN.write_bytes(b'rc4')
+        t.LEGACY_BIN.write_bytes(b'rc4')
         files=[t.CORE,t.BASE/'01.toml',t.BASE/'01.json']
         before=[p.read_bytes() for p in files]
         with patch.object(t,'RC4_SHA256',hashlib.sha256(b'rc4').hexdigest()),patch.object(t,'output',return_value=f'{t.VERSION} / core {t.CORE_VERSION}') as check:
@@ -161,6 +163,48 @@ class Tests(unittest.TestCase):
         self.assertEqual((t.BASE/'backups/rc4-manager/tsux').read_bytes(),b'rc4')
         self.assertIn('不必迁移',self.printed.getvalue())
         self.assertEqual(t.read_json(marker)['version'],t.VERSION)
+
+    def test_rc5_update_migrates_command(self):
+        marker=t.BASE/'installed.json'
+        t.write_json(marker,dict(version='0.1.0-rc.5',core=t.CORE_VERSION,init='systemd'))
+        t.persist(line()); t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'core')
+        t.LEGACY_BIN.write_bytes(b'rc5')
+        with patch.object(t,'RC5_SHA256',hashlib.sha256(b'rc5').hexdigest()),patch.object(t,'output',return_value=f'{t.VERSION} / core {t.CORE_VERSION}') as check:
+            t.update_ui()
+            check.assert_called_once_with(t.BIN,'--version')
+        self.assertEqual(t.BIN.read_bytes(),Path(t.__file__).read_bytes())
+        self.assertEqual(t.LEGACY_BIN.read_bytes(),t.alias_script().encode())
+        self.assertEqual((t.BASE/'backups/rc5-manager/tsux').read_bytes(),b'rc5')
+        self.assertEqual(t.read_json(marker)['version'],t.VERSION)
+
+    def test_legacy_command_update_failure_rolls_back(self):
+        marker=t.BASE/'installed.json'
+        meta=dict(version='0.1.0-rc.5',core=t.CORE_VERSION,init='systemd')
+        t.write_json(marker,meta); t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'core')
+        t.LEGACY_BIN.write_bytes(b'rc5')
+        with patch.object(t,'RC5_SHA256',hashlib.sha256(b'rc5').hexdigest()),patch.object(t,'output',return_value='bad self test'):
+            self.assertRaises(t.Error,t.update_ui)
+        self.assertEqual(t.LEGACY_BIN.read_bytes(),b'rc5')
+        self.assertFalse(t.BIN.exists())
+        self.assertEqual(t.read_json(marker),meta)
+
+    def test_fresh_install_creates_tbsx_and_legacy_alias(self):
+        args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
+        def response(*args,**kwargs):
+            text=''
+            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            return subprocess.CompletedProcess(args,0,text,'')
+        with patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=response):
+            t.install(args)
+        self.assertTrue(t.BIN.is_file())
+        self.assertTrue(t.LEGACY_BIN.is_file())
+        self.assertEqual(t.LEGACY_BIN.read_bytes(),t.alias_script().encode())
+        self.assertIn('管理命令：tbsx',self.printed.getvalue())
+        with patch.object(t,'run',return_value=subprocess.CompletedProcess([],0,'','')):
+            t.uninstall()
+        self.assertFalse(t.BIN.exists())
+        self.assertFalse(t.LEGACY_BIN.exists())
 
     def test_quick_export_skip_deny_or_eof(self):
         with patch.object(t,'interactive_tty',return_value=True), patch.object(t,'confirm',real_confirm):
