@@ -147,6 +147,82 @@ class Tests(unittest.TestCase):
         with patch.object(t,'suggested_host',return_value=''),patch('builtins.input',side_effect=['','host:123','hk.example.org']):
             self.assertEqual(t.ask_host(),'hk.example.org')
 
+    def test_rc4_update_does_not_migrate_or_restart(self):
+        marker=t.BASE/'installed.json'
+        t.write_json(marker,dict(version='0.1.0-rc.4',core=t.CORE_VERSION,init='systemd'))
+        t.persist(line()); t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'core')
+        t.BIN.write_bytes(b'rc4')
+        files=[t.CORE,t.BASE/'01.toml',t.BASE/'01.json']
+        before=[p.read_bytes() for p in files]
+        with patch.object(t,'RC4_SHA256',hashlib.sha256(b'rc4').hexdigest()),patch.object(t,'output',return_value=f'{t.VERSION} / core {t.CORE_VERSION}') as check:
+            t.update_ui(); t.update_ui()
+            check.assert_called_once_with(t.BIN,'--version')
+        self.assertEqual([p.read_bytes() for p in files],before)
+        self.assertEqual((t.BASE/'backups/rc4-manager/tsux').read_bytes(),b'rc4')
+        self.assertIn('不必迁移',self.printed.getvalue())
+        self.assertEqual(t.read_json(marker)['version'],t.VERSION)
+
+    def test_quick_export_skip_deny_or_eof(self):
+        with patch.object(t,'interactive_tty',return_value=True), patch.object(t,'confirm',real_confirm):
+            for keys in ([''],['0'],['1',''],['3','n'],[EOFError],['1',KeyboardInterrupt]):
+                with patch('builtins.input',side_effect=keys):
+                    self.assertFalse(t.quick_export(line()))
+        self.assertNotIn(line()['key'],self.printed.getvalue())
+
+    def test_quick_export_link_is_one_clean_line(self):
+        with patch.object(t,'interactive_tty',return_value=True),patch('builtins.input',side_effect=['?','1']):
+            self.assertTrue(t.quick_export(line()))
+        output=self.printed.getvalue()
+        self.assertEqual([s for s in output.splitlines() if line()['key'] in s],[t.link(line())])
+        self.assertIn('右上角保存',output)
+        self.assertIn('共用一个密码的出口',output)
+
+    def test_quick_export_qr_without_dependency(self):
+        with patch.object(t,'interactive_tty',return_value=True),patch.object(t.shutil,'which',return_value=None),patch('builtins.input',side_effect=['2','1']):
+            self.assertTrue(t.quick_export(line()))
+        self.assertIn('未安装 qrencode',self.printed.getvalue())
+        self.assertIn(t.link(line()),self.printed.getvalue())
+
+    def test_quick_export_qr_uses_stdin(self):
+        with patch.object(t,'interactive_tty',return_value=True),patch.object(t.shutil,'which',return_value='qrencode'),patch('builtins.input',return_value='2'),patch.object(t.subprocess,'run') as qr:
+            self.assertTrue(t.quick_export(line()))
+            qr.assert_called_once_with(['qrencode','-t','ANSIUTF8'],input=t.link(line()),text=True,check=True)
+        self.assertNotIn(line()['key'],self.printed.getvalue())
+
+    def test_quick_export_toml(self):
+        with patch.object(t,'interactive_tty',return_value=True),patch('builtins.input',return_value='3'):
+            self.assertTrue(t.quick_export(line()))
+        self.assertTrue(self.printed.getvalue().endswith(t.client(line())))
+
+    def test_noninteractive_skip(self):
+        with patch.object(t,'interactive_tty',return_value=False),patch('builtins.input') as read:
+            self.assertFalse(t.quick_export(line()))
+            read.assert_not_called()
+        self.assertFalse(self.printed.getvalue())
+
+    def test_add_success_offers_link_but_scripted_add_does_not(self):
+        t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
+        with patch.object(t,'change'), patch.object(t,'quick_export') as offer, patch('builtins.input',side_effect=['Hong Kong','15300']):
+            t.dispatch(t.parser().parse_args(['add','--name','A','--port','12345']))
+            offer.assert_not_called()
+            node=t.dispatch(t.parser().parse_args(['add']))
+            offer.assert_called_once_with(node)
+            self.assertNotIn(node['key'],self.printed.getvalue())
+
+    def test_interactive_install_export_outside_rollback(self):
+        args=t.parser().parse_args(['install','--host','hk.example.org','--name','Test','--port','15500'])
+        def mock_run(*args,**kwargs):
+            text=''
+            if args[-1]=='-version': text='tsubasa-tun 301.01 (wire protocol 1; go linux/amd64; fec table)'
+            if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate'.split())
+            return subprocess.CompletedProcess(args,0,text,'')
+        with patch.object(t,'interactive_tty',return_value=True),patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=mock_run),patch.object(t,'check_bbr'),patch.object(t,'start'),patch.object(t,'show_export',side_effect=t.Error('test export error')),patch('builtins.input',side_effect=['1','']):
+            t.install(args)
+        self.assertTrue(t.BIN.is_file())
+        self.assertEqual(t.get(1)['name'],'Test')
+        self.assertIn('节点未受影响',self.printed.getvalue())
+        self.assertNotIn(t.get(1)['key'],self.printed.getvalue())
+
     def test_default_line_label(self):
         t.write_json(t.BASE/'installed.json',{'host':'hk.example.org'})
         with patch.object(t,'change') as change,patch('builtins.input',side_effect=['','15300']):

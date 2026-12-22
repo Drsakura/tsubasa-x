@@ -7,7 +7,7 @@ fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15307] [--bbr] [--install-only] [--archive PATH] [--accept-rc]'
-    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 更新管理器，不动核心和线路；再选 1 迁移旧网段。'
+    echo 'sh install.sh --update-ui   从 RC.2 / RC.3 / RC.4 更新管理器，不动核心和线路。'
     echo '交互式安装 Tsubasa-X 测试版。--accept-rc 表示明确同意安装候选版。'
     exit 0
 fi
@@ -93,9 +93,10 @@ import unicodedata
 from urllib.parse import quote
 from urllib.request import urlopen
 
-VERSION = '0.1.0-rc.4'
+VERSION = '0.1.0-rc.5'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
+RC4_SHA256 = '19c1e1174a26a2ef122ffb85444c51f549f9a8c9af07d599a7fc6283316e4746'
 PROFILE = 'tun-v1'
 STANDARD_NET = ipaddress.ip_network('10.9.0.0/24')
 ONE_ONLY = '每台 VPS 只管理一个节点。请用菜单 3 修改现有节点；要增加节点，请在另一台 VPS 安装。'
@@ -783,9 +784,10 @@ def update_ui():
     if meta.get('version') == VERSION and new == old:
         print('  已是当前版本，未修改。')
         return
-    expected = {'0.1.0-rc.2':RC2_SHA256,'0.1.0-rc.3':RC3_SHA256}.get(meta.get('version'))
+    expected = {'0.1.0-rc.2':RC2_SHA256,'0.1.0-rc.3':RC3_SHA256,
+                '0.1.0-rc.4':RC4_SHA256}.get(meta.get('version'))
     need(expected and hashlib.sha256(old).hexdigest()==expected,
-         '仅支持原版 RC.2 / RC.3。管理器版本不同或文件被修改，未覆盖。')
+         '仅支持原版 RC.2 / RC.3 / RC.4。管理器版本不同或文件被修改，未覆盖。')
     lines = records()
     need(len(lines)<=1, '检测到多个旧实例。保留当前版本和所有线路；请先在旧管理器自行整理到单节点。')
     for d in lines.values():
@@ -811,7 +813,9 @@ def update_ui():
             atomic(marker,(folder/'installed.json').read_bytes())
             raise
     print(paint('  ✓ 菜单已更新，线路未重启。','32'))
-    if lines:
+    if lines and next(iter(lines.values())).get('profile') == PROFILE:
+        print('  已使用统一网段，不必迁移。选 8 查看分享链接，选 1 查看导入步骤。')
+    elif lines:
         print('  原网段不变。需要与其他 VPS 共用客户端时，选 1 迁移；会先备份并要求确认。')
 
 
@@ -891,9 +895,12 @@ def install(args):
         except FAILURES as e:
             raise Error(f'{e}。管理器已安装，输入 tsux 重新添加，无需重装。') from e
         if not args.accept_rc:
-            print('  第一次使用选 7 获取完整配置；已有统一配置选 8，只追加链接。')
-            if terminal():
-                input('\n  按回车进入管理菜单 … ')
+            if interactive_tty():
+                # Keep the setup summary in scrollback, not the credentials.
+                with screen():
+                    print(f"  已启动：{node_name(d)} · 云安全组放行 UDP {d['ports']}")
+                    if quick_export(d):
+                        input('\n  按回车进入管理菜单 … ')
 
 
 # Network rules belong to the lifetime of one service. Never flush a chain.
@@ -1193,7 +1200,8 @@ def migrate(rollback=False):
         path.unlink()
         print('  已恢复原网段，请使用原客户端配置。')
     else:
-        print('  迁移完成。首次配置选 7，追加节点选 8。回退：tsux migrate --rollback')
+        print('  迁移完成。追加节点选 8，首次配置选 7。回退：tsux migrate --rollback')
+        return target
 
 
 def add(args):
@@ -1206,7 +1214,7 @@ def add(args):
         change(d)
     print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
-    print(f"  配置  tsux config {d['id']}     链接  tsux link {d['id']}\n")
+    print('  追加节点：tsux link    首次配置：tsux config')
     return d
 
 
@@ -1320,6 +1328,67 @@ def uninstall():
     print(f'已卸载。备份仍在 {BASE}。')
 
 
+def interactive_tty():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def show_export(d, kind, *, guided=False):
+    if kind == 'config':
+        if guided:
+            print('  首次使用：将下方完整内容保存为 yamabiko.toml，放在客户端程序旁。')
+            print('  已有配置请先备份。追加节点不要覆盖原文件，请改用分享链接。\n')
+        print(client(d),end='')
+        return
+    uri = link(d)  # Legacy profiles cannot safely use a standalone link.
+    if guided:
+        print('  仅用于网卡模式 · 10.9.0.2/24 · FEC 开启。')
+        if kind == 'link':
+            print('  只复制下方 tsubasa:// 开头的整行，不要复制提示文字。\n')
+    else:
+        print('含密码，仅用于网卡模式 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tsux config。',file=sys.stderr)
+    if kind == 'link':
+        print(uri)
+        if guided:
+            print('\n  yamabiko 运行中 → 设置 → 表单 → 服务器 → 用链接添加')
+            print('  每行一个链接 → 添加 → 右上角保存 → 按提示重启 → 运行页切换。')
+            print('  原节点在「共用一个密码的出口」？请先转为服务器，否则会被忽略。')
+    else:
+        need(shutil.which('qrencode'), '未安装 qrencode，改选分享链接即可，无需安装其他工具。')
+        subprocess.run(['qrencode','-t','ANSIUTF8'],input=uri,text=True,check=True)
+
+
+def quick_export(d):
+    """Post-commit UI only: a cancelled/failed export never undoes a working node."""
+    if not interactive_tty():
+        return False
+    heading('导入 yamabiko')
+    print('  1  显示分享链接    已有统一配置，推荐')
+    print('  2  显示二维码      需要 qrencode 和可识别链接的扫码工具')
+    print('  3  显示完整 TOML   首次使用，或尚未配置网卡')
+    print('  0  返回主菜单      稍后也可选 8 / 9 / 7')
+    choices = {'1':'link','2':'qr','3':'config'}
+    try:
+        while True:
+            pick = input('\n  请选择 [回车跳过]：').strip()
+            if pick in ('','0'):
+                return False
+            if pick not in choices:
+                print('  请输入 1、2、3 或 0。')
+                continue
+            if pick == '2' and not shutil.which('qrencode'):
+                print('  未安装 qrencode，可输入 1 查看链接。')
+                continue
+            if not confirm('内容包含密码。确认在当前终端显示？'):
+                return False
+            show_export(d,choices[pick],guided=True)
+            return True
+    except (KeyboardInterrupt,EOFError):
+        return False
+    except FAILURES as e:
+        print('  节点未受影响，导出未完成：',e)
+        return True
+
+
 def dispatch(a):
     cmd = a.cmd
     if cmd == 'update-ui':
@@ -1330,9 +1399,23 @@ def dispatch(a):
     if cmd in ('list','status'):
         return list_lines(a.json)
     if cmd == 'add':
-        return add(a)
+        d = add(a)
+        if getattr(a,'interactive',False) or not a.name:
+            quick_export(d)
+        return d
     if cmd == 'migrate':
-        return migrate(a.rollback)
+        d = migrate(a.rollback)
+        if d and getattr(a,'interactive',False):
+            quick_export(d)
+        return d
+    if cmd == 'guide':
+        lines = records()
+        need(len(lines)==1, '请刷新菜单后重试。')
+        d = next(iter(lines.values()))
+        need(d.get('profile')==PROFILE,'请先执行 tsux migrate。')
+        print('  已有统一配置：粘贴链接，点「添加」后再点「保存」。')
+        print('  旧 exits 需先转为 nodes。第一次使用请选完整 TOML。')
+        return quick_export(d)
     if cmd == 'firewall':
         with lock('network',wait=True):
             return firewall(a.action)
@@ -1374,8 +1457,11 @@ def dispatch(a):
     elif cmd == 'reset':
         need(confirm('重置密码后旧客户端将无法连接，确认？'), '已取消')
         backup()
-        change({**d,'key':secrets.token_hex(32)},d)
-        print('已重置，请重新导出完整配置。')
+        updated = {**d,'key':secrets.token_hex(32)}
+        change(updated,d)
+        print('已重置。请替换客户端原条目，勿重复添加同名节点。')
+        if getattr(a,'interactive',False) and updated.get('profile')==PROFILE:
+            quick_export(updated)
     elif cmd in ('stop','restart','start'):
         action = {'start':'启动','stop':'停止','restart':'重启'}[cmd]
         with working(f'正在{action}线路 {i}'):
@@ -1387,21 +1473,12 @@ def dispatch(a):
     elif cmd in ('enable','disable'):
         system(cmd,i)
         print('已更新开机自启，不改变当前运行状态。')
-    elif cmd == 'config':
-        if a.out:
-            with Path(a.out).open('x',encoding='utf8') as f:
-                f.write(client(d))
-            print('已保存：',a.out)
-        else:
-            print(client(d),end='')
-    elif cmd in ('link','qr'):
-        uri = link(d)
-        print('链接含密钥，仅追加到 10.9.0.2/24、FEC 开启的 nodes 配置。首次请用 tsux config。',file=sys.stderr)
-        if cmd == 'link':
-            print(uri)
-        else:
-            need(shutil.which('qrencode'), '请先安装 qrencode')
-            subprocess.run(['qrencode','-t','ANSIUTF8'],input=uri,text=True,check=True)
+    elif cmd == 'config' and a.out:
+        with Path(a.out).open('x',encoding='utf8') as f:
+            f.write(client(d))
+        print('已保存：',a.out)
+    elif cmd in ('config','link','qr'):
+        show_export(d,cmd,guided=getattr(a,'interactive',False))
     elif cmd == 'info':
         if getattr(a,'interactive',False):
             return details(d)
@@ -1440,7 +1517,7 @@ def parser():
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
     sub.add_parser('migrate').add_argument('--rollback',action='store_true',help='还原未经修改的已迁移节点')
-    for cmd in ('doctor','backup','uninstall','update-ui'):
+    for cmd in ('doctor','backup','uninstall','update-ui','guide'):
         sub.add_parser(cmd)
     return p
 
@@ -1469,7 +1546,7 @@ ITEMS = {
     '16':('修复规则','firewall fix'), '17':('检测 BBRv3','bbr auto'), '18':('撤销优化','bbr restore'),
     '19':('备份线路','backup'), '20':('恢复线路','restore'), '21':('卸载工具','uninstall'),
 }
-GROUPS = [('线路管理',(1,2,3,4,5,6,14)), ('连接与自启',(7,8,9,10,12,13,11)), ('系统维护',(15,16,17,18,19,20,21))]
+GROUPS = [('线路管理',(1,2,3,4,5,6,14)), ('连接与自启',(8,9,7,10,12,13,11)), ('系统维护',(15,16,17,18,19,20,21))]
 
 
 def shortcuts(w,compact,first_label='添加节点'):
@@ -1480,7 +1557,7 @@ def shortcuts(w,compact,first_label='添加节点'):
         return number+'  '+text(n)
     if compact:
         cols = max(1,min(3,(w-2)//16))
-        items = [1,2,3,7,8,15]
+        items = [1,8,7,2,3,15]
         return ['  '+'    '.join(entry(n) for n in items[j:j+cols]) for j in range(0,6,cols)] + ['  '+paint('m')+'   全部操作']
     if w>=62:
         stride = (w-2)//3
@@ -1550,12 +1627,6 @@ def menu_action(p, pick, rows):
     title,cmd = primary_action(rows) if pick=='1' else ITEMS[pick]
     args = cmd.split()
     heading(f'{pick}  /  {title}')
-    if cmd == 'guide':
-        print('  首台：选 7，保存完整 TOML 作为 yamabiko 的网卡配置。')
-        print('  其他 VPS：选 8，复制链接到「设置 → 表单 → 服务器 → 用链接添加」。')
-        print('  保持 10.9.0.2/24、FEC 开启。保存并按提示重启，之后在运行页切换。')
-        print('  原来使用 exits 的节点请先转成 nodes；不要拼接整份 TOML 或重复导入。')
-        return
     if 2 <= int(pick) <= 14:
         need(rows,'请先添加线路。')
         if len(rows)==1:
