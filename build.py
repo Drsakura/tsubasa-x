@@ -14,7 +14,7 @@ main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15303] [--paths 4] [--rate MBPS] [--install-only] [--archive PATH] [--accept-rc]'
     echo 'sh install.sh --update-ui   只更新管理器，不动核心和节点。'
-    echo '破坏性更新：新装使用 Wire v2，未适配的第三方客户端无法连接。--accept-rc 表示同意安装测试版。'
+    echo '新装使用 Wire v2，兼容 310 系列。破坏性更新仅涉及 Wire v1 客户端。--accept-rc 表示同意安装测试版。'
     exit 0
 fi
 [ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
@@ -46,7 +46,7 @@ else
     fail '需要 systemd 或已启动 OpenRC 的 Alpine VPS；普通容器不支持。'
 fi
 printf '\\n  Tsubasa-X    %s / %s    测试版\\n\\n' "$init" "$(uname -m)"
-echo '  破坏性更新：新装使用 Wire v2，请先确认所有客户端（含第三方）都已适配。'
+echo '  新装使用 Wire v2，兼容 310 系列。请确认第三方客户端已适配，Wire v1 无法连接。'
 if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
 [ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
 missing=0

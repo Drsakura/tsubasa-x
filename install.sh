@@ -8,7 +8,7 @@ main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15303] [--paths 4] [--rate MBPS] [--install-only] [--archive PATH] [--accept-rc]'
     echo 'sh install.sh --update-ui   只更新管理器，不动核心和节点。'
-    echo '破坏性更新：新装使用 Wire v2，未适配的第三方客户端无法连接。--accept-rc 表示同意安装测试版。'
+    echo '新装使用 Wire v2，兼容 310 系列。破坏性更新仅涉及 Wire v1 客户端。--accept-rc 表示同意安装测试版。'
     exit 0
 fi
 [ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
@@ -40,7 +40,7 @@ else
     fail '需要 systemd 或已启动 OpenRC 的 Alpine VPS；普通容器不支持。'
 fi
 printf '\n  Tsubasa-X    %s / %s    测试版\n\n' "$init" "$(uname -m)"
-echo '  破坏性更新：新装使用 Wire v2，请先确认所有客户端（含第三方）都已适配。'
+echo '  新装使用 Wire v2，兼容 310 系列。请确认第三方客户端已适配，Wire v1 无法连接。'
 if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
 [ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
 missing=0
@@ -98,11 +98,10 @@ import tempfile
 import threading
 import time
 import unicodedata
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = '0.2.0-beta.1'
-WIRE_WARNING = '破坏性更新：310.29 仅支持 Wire v2。300/301 客户端无法连接，未适配的第三方客户端也将无法使用。'
+VERSION = '0.2.0-beta.2'
 RC6_SHA256 = '55925744919c653a5d1c2852486942c365c87c4df212a389b5bdb289bb57ba8e'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
@@ -112,17 +111,22 @@ PROFILE = 'tun-v1'
 STANDARD_NET = ipaddress.ip_network('10.9.0.0/24')
 ONE_ONLY = '每台 VPS 只管理一个节点。修改请选「节点管理」，新增设备请选「设备管理与分享」。'
 OLD_CORE = '301.01'
-TARGET_CORE = '310.29'
+PREVIOUS_CORE = '310.29'
+TARGET_CORE = '310.34'
+WIRE_V2 = (PREVIOUS_CORE,TARGET_CORE)
+WIRE_WARNING = f'破坏性更新：{TARGET_CORE} 仅支持 Wire v2。300/301 客户端无法连接，未适配的第三方客户端也将无法使用。'
 CORE_VERSION = TARGET_CORE
 HASHES = {
-    'amd64': '7bd024596e800c9a1292476147be5fe662db4aca8b234c4cdd506d35b8e0ab2a',
-    'arm64': 'f73a0b170941939e943415fb83654db49617ceead8d682b732bd1b6e63a89bc2',
+    'amd64': '87b4f806264790dadaeedad9dcbf9487d030bc99ab29b43a58f0e0d73bc1889b',
+    'arm64': 'ce67d244425cf653247c830b78444020f6c2f546644ac5fa487f9588080dbb2a',
 }
 BINARY_HASHES = {
     OLD_CORE: {'amd64':'334953ff7eecc079fa5df82f57155c0329aef50e8c70fa0f731250b6e6d75056',
                'arm64':'449184001796e03c32a7bae5d970b31cbd2ec95e9895d2dbc9f6a695cf38e786'},
-    TARGET_CORE: {'amd64':'e189dc486ed482d72dd5acfd5e75a399acdc6dcb429ea86c8bbe5d4e1f86457b',
-                  'arm64':'5f6f9bdda32e8e74469674ecf7a78b557c0a067c3553f8c8e5f511ec2278e6d2'},
+    PREVIOUS_CORE: {'amd64':'e189dc486ed482d72dd5acfd5e75a399acdc6dcb429ea86c8bbe5d4e1f86457b',
+                    'arm64':'5f6f9bdda32e8e74469674ecf7a78b557c0a067c3553f8c8e5f511ec2278e6d2'},
+    TARGET_CORE: {'amd64':'781126bb3a315181297214df511b86d0c014db1fc5b7dbaab2db5944eec1ea0a',
+                  'arm64':'7c4a24a41a498390e50f381f1249e7c21ab26af28320e71ea45af4187bdc9dcc'},
 }
 BASE = Path('/etc/tsubasa-x')
 LIB = Path('/usr/local/lib/tsubasa-x')
@@ -596,7 +600,13 @@ def link(d, device=None):
     need(d.get('profile') == PROFILE or 'devices' in d, '旧网段请先执行 tbsx migrate，或用 tbsx config 导出原配置。')
     x = select_device(d,device)
     need(x['enabled'], '该设备已停用，请先启用')
-    return f"tsubasa://{x['key']}@{endpoint(d)}?transport=udp&obfs=tls#{quote(node_name(d), safe='')}"
+    params = {'transport':'udp','obfs':'tls'}
+    if 'devices' in d:
+        # yamabiko 310.34 first start reads ip; Marmot 2.9.28 reads tun.
+        # Both must receive the same host prefix, never the network address.
+        address = x['ip']+'/24'
+        params.update(ip=address,tun=address,paths=d['paths'],fec=str(d['fec']).lower())
+    return f"tsubasa://{x['key']}@{endpoint(d)}?{urlencode(params)}#{quote(node_name(d), safe='')}"
 
 
 def running(i):
@@ -681,7 +691,7 @@ def new_line(name, host, port='', rate=0, paths=4):
     spec = port_text(ports(port)) if port else auto_ports({})
     d = validate(dict(id='01', name=name.strip() or 'Tsu-X', host=host, ports=spec,
                       key=secrets.token_hex(32), mbps=rate, fec=True, profile=PROFILE))
-    return as_multi(d,paths) if CORE_VERSION==TARGET_CORE else d
+    return as_multi(d,paths) if CORE_VERSION in WIRE_V2 else d
 
 
 def persist(d):
@@ -894,7 +904,7 @@ def installed_command():
 def select_core(version):
     # Service hooks are separate processes. Read the installed version, not the download target.
     global CORE_VERSION, CORE, SERVICE
-    need(version in (OLD_CORE,TARGET_CORE), '未知核心版本，拒绝接管')
+    need(version in (OLD_CORE,*WIRE_V2), '未知核心版本，拒绝接管')
     SERVICE = SERVICE.replace(f'/{CORE_VERSION}/tsubasa-tun',f'/{version}/tsubasa-tun')
     CORE_VERSION = version
     CORE = LIB / version / 'tsubasa-tun'
@@ -971,7 +981,9 @@ def _version_line(label, current, latest, core=False):
     elif key is None or local is None:
         hint = '未检查或检查失败 · 主菜单选 4 → 1'
     elif key > local:
-        hint = f'发现新版 {latest}' + ('（仅提示）' if core else ' · 主菜单选 4 → 2')
+        hint = f'发现新版 {latest} · 主菜单选 4 → 2'
+        if core:
+            hint = f'发现新版 {latest}' + (' · 主菜单选 4 → 3' if latest==TARGET_CORE else '（仅提示）')
     elif key == local:
         hint = '与发布版一致'
     else:
@@ -989,7 +1001,7 @@ def version_lines():
                 values = data
     except _UPDATE_ERRORS:
         pass
-    wire = '2' if CORE_VERSION==TARGET_CORE else '1'
+    wire = '2' if CORE_VERSION in WIRE_V2 else '1'
     lines = [_version_line('脚本', VERSION, values.get('manager')),
              _version_line('核心', CORE_VERSION, values.get('core'), True)+' · Wire v'+wire]
     if not values and not cache.exists():
@@ -1155,6 +1167,8 @@ def update_ui(source=None):
         print('  原网段不变。')
     if CORE_VERSION==OLD_CORE:
         print('  核心仍是 301.01，原客户端继续使用。准备好 Wire v2 客户端后再选 4 → 3。')
+    elif CORE_VERSION==PREVIOUS_CORE:
+        print(f'  核心仍是 {CORE_VERSION}，分享链接已适配新版客户端。选 4 → 3 可升级至 {TARGET_CORE}。')
     return True
 
 
@@ -1176,9 +1190,10 @@ def rollback_ui():
         atomic(BIN,new,0o755)
         need(output(BIN,'--version')==f"{prev['version']} / core {CORE_VERSION}",'回滚版本自检失败')
         # A newer core transition may have happened since the manager backup.
-        prev.pop('core_rollback',None)
-        if 'core_rollback' in meta:
-            prev['core_rollback'] = meta['core_rollback']
+        for field in ('core_rollback','previous_v2'):
+            prev.pop(field,None)
+            if field in meta:
+                prev[field] = meta[field]
         write_json(marker,prev)
     except (Exception,KeyboardInterrupt):
         atomic(BIN,old,0o755)
@@ -1188,7 +1203,7 @@ def rollback_ui():
 
 
 def verify_core(path, version):
-    wire = 2 if version==TARGET_CORE else 1
+    wire = 2 if version in WIRE_V2 else 1
     need(f'tsubasa-tun {version} (wire protocol {wire};' in output(path,'-version'), '核心版本或 Wire Protocol 不符')
     help_text = run(path,'-h')
     flags = set(re.findall(r'(?m)^\s+-(\S+)', help_text.stdout+'\n'+help_text.stderr))
@@ -1199,6 +1214,7 @@ def verify_core(path, version):
 
 
 def apply_core(meta, line):
+    same_wire = CORE_VERSION in WIRE_V2 and meta['core'] in WIRE_V2
     select_core(meta['core'])
     if OPENRC:
         if line:
@@ -1206,7 +1222,7 @@ def apply_core(meta, line):
     else:
         atomic(UNIT,SERVICE,0o644)
         run('systemctl','daemon-reload')
-    if line:
+    if line and not same_wire:
         persist(line)
         if 'devices' not in line:
             peer_path(line['id']).unlink(missing_ok=True)
@@ -1240,12 +1256,24 @@ def switch_core(rollback=False, archive=None):
         if OPENRC:
             check_init(i)
         need(state_of(i) in ('active','inactive'), '请先处理异常服务')
-    target = OLD_CORE if rollback else TARGET_CORE
+    # Same-wire updates only change the executable. Leave Beta.1's optional
+    # Wire v1 rollback fingerprint intact for after a return to 310.29.
+    updated = dict(meta)
+    if rollback:
+        need(CORE_VERSION in WIRE_V2, '没有旧核心回滚点')
+        if 'previous_v2' in meta:
+            need(CORE_VERSION==TARGET_CORE and meta['previous_v2']==PREVIOUS_CORE, '核心回滚记录无效')
+            target = updated.pop('previous_v2')
+        else:
+            need('core_rollback' in meta, '没有旧核心回滚点')
+            target = OLD_CORE
+    else:
+        target = TARGET_CORE
+    updated['core'] = target
     path = LIB/target/'tsubasa-tun'
     need(not path.is_symlink() and not path.parent.is_symlink(), '核心路径异常')
-    updated = {**meta,'core':target}
-    if rollback:
-        need(CORE_VERSION==TARGET_CORE and 'core_rollback' in meta,'没有旧核心回滚点')
+    need(not d or ('devices' in d)==(CORE_VERSION in WIRE_V2),'节点记录与核心模式不符，拒绝切换')
+    if target==OLD_CORE:
         saved = updated.pop('core_rollback')
         need(saved==record_fingerprint(d),'迁移后设备或节点已更改，拒绝覆盖。请先备份并人工核对。')
         line = None
@@ -1253,23 +1281,32 @@ def switch_core(rollback=False, archive=None):
             line = {k:v for k,v in d.items() if k not in ('devices','paths')}
             line['key'] = select_device(d)['key']
             validate(line)
-        need(path.is_file() and digest(path.read_bytes())==BINARY_HASHES[target][arch],'原核心缺失或有变化')
         need(confirm('回滚至 301.01？Wire v2 客户端将无法连接，需换回旧客户端。'),'已取消')
-    else:
+    elif CORE_VERSION==OLD_CORE:
         need(not d or not any(f.exists() or f.is_symlink() for f in (peer_path(i),socket_path(i))), '发现非托管设备配置或控制接口')
         line = as_multi(d) if d else None
-        print('  301.01 → 310.29（Wire v1 → v2）· 运行中的节点将中断。')
+        print(f'  {CORE_VERSION} → {target}（Wire v1 → v2）· 运行中的节点将中断。')
         print(paint('  '+WIRE_WARNING,'1;33'))
         print('  请先确认所有设备都支持 Wire v2。不能确认时请取消，并保留独立 SSH 或 VPS 控制台。')
         print('  原密码和地址迁为默认设备。验证后再添加设备；有后续变更时禁止覆盖回滚。')
         need(confirm('已准备兼容客户端，备份并升级核心？'),'已取消')
+        updated['core_rollback'] = record_fingerprint(line)
+    else:
+        line = d
+        print(f'  {CORE_VERSION} → {target} · 均为 Wire v2，保留当前节点和全部设备，不需要重新导入。')
+        print('  运行中的节点会短暂中断，本次运行流量统计会清零。')
+        need(confirm('备份并回滚协议核心？' if rollback else '备份并升级协议核心？'),'已取消')
+        if not rollback:
+            updated['previous_v2'] = CORE_VERSION
+    if rollback:
+        need(path.is_file() and digest(path.read_bytes())==BINARY_HASHES[target][arch],'原核心缺失或有变化')
+    else:
         data = download(arch,archive)
         path.parent.mkdir(mode=0o700,exist_ok=True)
         if path.exists():
             need(path.is_file() and path.read_bytes()==data,'已有其他核心文件，不覆盖')
         else:
             atomic(path,data,0o755)
-        updated['core_rollback'] = record_fingerprint(line)
     verify_core(path,target)
     online = bool(d and running(i))
     backup()
@@ -1320,7 +1357,7 @@ def install(args):
     host = hostname(args.host.strip()) if args.host else ask_host()
     args.host = host
     print('\n'+paint('  '+WIRE_WARNING,'1;33'))
-    print('  每台 VPS 一个节点 · 设备独立地址和密码 · 推荐 yamabiko 310.29。')
+    print('  每台 VPS 一个节点 · 设备独立地址和密码 · 推荐 yamabiko 310.34 或 Marmot Android 2.9.28。')
     print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
     print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
@@ -1791,13 +1828,14 @@ def backup():
 
 def restore(file):
     data = read_json(Path(file))
-    need(data['format'] == 1 and data['core'] == CORE_VERSION and isinstance(data['items'],list), '备份版本不匹配')
+    compatible = data['core']==CORE_VERSION or (CORE_VERSION in WIRE_V2 and data['core'] in WIRE_V2)
+    need(data['format'] == 1 and compatible and isinstance(data['items'],list), '备份版本不匹配')
     need(len(data['items']) <= 1, '多节点备份不能在单节点版恢复，未写入任何数据。')
     lines = records()
     pending = []
     for item in data['items']:
         d = validate(item['line'])
-        need(('devices' in d)==(CORE_VERSION==TARGET_CORE), '备份的设备模式与运行核心不匹配')
+        need(('devices' in d)==(CORE_VERSION in WIRE_V2), '备份的设备模式与运行核心不匹配')
         need(type(item['online']) is bool and type(item['boot']) is bool, '备份状态无效')
         if lines.get(d['id']) == d:
             continue
@@ -1867,17 +1905,17 @@ def add(args):
     paths = args.paths
     rate = args.rate
     if not args.name:
-        if paths is None and CORE_VERSION==TARGET_CORE:
+        if paths is None and CORE_VERSION in WIRE_V2:
             paths = int(input('  客户端并发路径 1–16 [回车 4]：').strip() or '4')
         if rate is None:
             rate = int(input('  共享 Streams 下行上限 Mbps [回车不限]：').strip() or '0')
-    need(paths is None or CORE_VERSION==TARGET_CORE,'旧核心管理模式暂不支持设置并发路径')
+    need(paths is None or CORE_VERSION in WIRE_V2,'旧核心管理模式暂不支持设置并发路径')
     d = new_line(name, args.host or default, spec, rate or 0, 4 if paths is None else paths)
     with working('创建网卡、放行端口并检查监听'):
         change(d)
     print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
-    print('  首次使用：tbsx config    已有匹配网卡配置：tbsx link')
+    print('  分享链接：tbsx link    完整配置：tbsx config')
     if 'devices' in d:
         print('  默认设备 01 已创建。其他设备请单独添加，不要共用配置。')
     return d
@@ -1997,12 +2035,14 @@ def uninstall():
     if not OPENRC:
         UNIT.unlink()
         run('systemctl','daemon-reload')
-    other = OLD_CORE if CORE_VERSION==TARGET_CORE else TARGET_CORE
-    spare = LIB/other/'tsubasa-tun'
-    if not spare.parent.is_symlink() and not spare.is_symlink() and spare.is_file() and digest(spare.read_bytes()) in BINARY_HASHES[other].values():
-        spare.unlink()
-        with contextlib.suppress(OSError):
-            spare.parent.rmdir()
+    for other,hashes in BINARY_HASHES.items():
+        if other==CORE_VERSION:
+            continue
+        spare = LIB/other/'tsubasa-tun'
+        if not spare.parent.is_symlink() and not spare.is_symlink() and spare.is_file() and digest(spare.read_bytes()) in hashes.values():
+            spare.unlink()
+            with contextlib.suppress(OSError):
+                spare.parent.rmdir()
     CORE.unlink()
     for folder in (CORE.parent,LIB):
         with contextlib.suppress(OSError):
@@ -2018,7 +2058,7 @@ def interactive_tty():
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def show_export(d, kind, *, guided=False, device=None, enhanced=False):
+def show_export(d, kind, *, guided=False, device=None):
     x = select_device(d,device)
     if kind == 'config':
         if guided:
@@ -2027,12 +2067,16 @@ def show_export(d, kind, *, guided=False, device=None, enhanced=False):
         print(client(d,device),end='')
         return
     uri = link(d,device)
-    if enhanced:
-        need('devices' in d,'增强分享仅支持多设备节点')
-        base,tag = uri.split('#',1)
-        uri = f"{base}&tun={x['ip']}%2F24&paths={d['paths']}&fec={int(d['fec'])}#{tag}"
     note = f"设备 {x['id']} · 网卡 {x['ip']}/24 · FEC {'开' if d['fec'] else '关'} · 并发 {d.get('paths',1)} 路"
-    warning = '官方 yamabiko 不会从链接或二维码导入以上设置。首次使用请导出完整 TOML。'
+    if 'devices' in d:
+        warning = ('yamabiko 310.34 首次导入会设置网卡地址，默认 1 路、FEC 开。'
+                   '已有配置请核对地址；要保留指定路数和 FEC 请用完整 TOML。')
+        if d['paths']>8:
+            warning += ' Marmot 2.9.28 最多导入 8 路。'
+        if not d['fec']:
+            warning += ' 当前节点关闭了 FEC，官方客户端请使用完整 TOML。'
+    else:
+        warning = '当前节点仍是 Wire v1，请使用对应旧版客户端和完整 TOML。'
     if guided:
         print('  '+note+'\n  '+warning)
         if kind == 'link':
@@ -2042,7 +2086,9 @@ def show_export(d, kind, *, guided=False, device=None, enhanced=False):
     if kind == 'link':
         print(uri)
         if guided:
-            print('\n  yamabiko 运行中 → 设置 → 表单 → 服务器 → 用链接添加')
+            if 'devices' in d:
+                print('\n  首次打开 yamabiko 310.34 可直接粘贴；Marmot 2.9.28 可导入同一链接。')
+            print('\n  已有配置：yamabiko 运行中 → 设置 → 表单 → 服务器 → 用链接添加')
             print('  每行一个链接 → 添加 → 右上角保存 → 按提示重启 → 运行页切换。')
             print('  原节点在「共用一个密码的出口」？请先转为服务器，否则会被忽略。')
     else:
@@ -2055,9 +2101,9 @@ def quick_export(d,device=None):
     if not interactive_tty():
         return False
     heading('导入 yamabiko')
-    print('  1  显示分享链接    仅适合已有匹配网卡地址的配置')
+    print('  1  显示分享链接    '+('yamabiko 310.34 / Marmot 2.9.28' if 'devices' in d else '旧版客户端，请核对网卡地址'))
     print('  2  显示二维码      需要 qrencode 和可识别链接的扫码工具')
-    print('  3  显示完整 TOML   新设备推荐，含网卡地址和并发路径')
+    print('  3  显示完整 TOML   使用指定的网卡地址、并发路径和 FEC')
     print('  0  返回            稍后可在「设备管理与分享」导出')
     choices = {'1':'link','2':'qr','3':'config'}
     try:
@@ -2118,7 +2164,7 @@ def dispatch(a):
         need(d.get('profile')==PROFILE or 'devices' in d,'请先执行 tbsx migrate。')
         need(len(d.get('devices',[]))<=1,'请在「设备管理与分享」选择设备后导出。')
         print('  已有统一配置：粘贴链接，点「添加」后再点「保存」。')
-        print('  旧 exits 需先转为 nodes。第一次使用请选完整 TOML。')
+        print('  旧 exits 需先转为 nodes。如需保留并发路数，请选完整 TOML。')
         return quick_export(d)
     if cmd == 'firewall':
         with lock('network',wait=True):
@@ -2186,7 +2232,7 @@ def dispatch(a):
             f.write(text)
         print('已保存：',a.out)
     elif cmd in ('config','link','qr'):
-        show_export(d,cmd,guided=getattr(a,'interactive',False),device=a.device,enhanced=getattr(a,'enhanced',False))
+        show_export(d,cmd,guided=getattr(a,'interactive',False),device=a.device)
     elif cmd == 'info':
         if getattr(a,'interactive',False):
             return details(d)
@@ -2230,7 +2276,7 @@ def parser():
         if cmd in ('config','link','qr'):
             s.add_argument('--device',type=ident,help='设备编号')
         if cmd in ('link','qr'):
-            s.add_argument('--enhanced',action='store_true',help='附带 TBSX 扩展参数；官方客户端不识别扩展')
+            s.add_argument('--enhanced',action='store_true',help=argparse.SUPPRESS)  # Beta.1 alias; now the default
     devices = sub.add_parser('device').add_subparsers(dest='action',required=True)
     for action in ('list','add','rename','reset','enable','disable','del'):
         s = devices.add_parser(action)
@@ -2334,6 +2380,8 @@ def menu_overview(section, rows, d):
         notes = ['选 1 查询 GitHub · 不自动升级']
         if CORE_VERSION==OLD_CORE:
             notes.append(WIRE_WARNING)
+        elif CORE_VERSION==PREVIOUS_CORE:
+            notes.append(f'选 3 可升级到 {TARGET_CORE} · Wire v2 兼容，保留所有设备。')
         return [*version_lines(),*notes]
     if section == '3':
         return [*menu_system(), '仅调整系统 TCP，不更换内核。', 'BBR 不等于已确认 BBRv3。']

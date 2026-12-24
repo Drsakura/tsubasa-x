@@ -162,7 +162,7 @@ class Tests(unittest.TestCase):
         args=t.parser().parse_args(['install','--accept-rc','--host','hk.example.org','--install-only'])
         def response(*args,**kwargs):
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-version': text='tsubasa-tun 310.34 (wire protocol 2; go linux/amd64; fec table)'
             if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=response):
@@ -227,7 +227,7 @@ class Tests(unittest.TestCase):
         args=t.parser().parse_args(['install','--host','hk.example.org','--name','Test','--port','15500'])
         def mock_run(*args,**kwargs):
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-version': text='tsubasa-tun 310.34 (wire protocol 2; go linux/amd64; fec table)'
             if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'interactive_tty',return_value=True),patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'fake'),patch.object(t,'run',side_effect=mock_run),patch.object(t,'check_bbr'),patch.object(t,'start'),patch.object(t,'show_export',side_effect=t.Error('test export error')),patch('builtins.input',side_effect=['1','']):
@@ -573,7 +573,7 @@ class Tests(unittest.TestCase):
             if t.OPENRC:
                 self.assertNotEqual(args[0],'systemctl')
             text=''
-            if args[-1]=='-version': text='tsubasa-tun 310.29 (wire protocol 2; go linux/amd64; fec table)'
+            if args[-1]=='-version': text='tsubasa-tun 310.34 (wire protocol 2; go linux/amd64; fec table)'
             if args[-1]=='-h': text='\n'.join('  -'+key for key in 'transport mode config listen tun tun-addr streams gateway fec obfs cc password max-rate peers control multi'.split())
             return subprocess.CompletedProcess(args,0,text,'')
         with patch.object(t,'preflight'), patch.object(t.platform,'machine',return_value='x86_64'), patch.object(t.shutil,'which',return_value=None), patch.object(t,'download',return_value=b'fake') as download, patch.object(t,'run',side_effect=response):

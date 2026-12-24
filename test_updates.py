@@ -73,6 +73,14 @@ class UpdateTests(unittest.TestCase):
         self.confirm.assert_not_called()
         self.install.assert_not_called()
 
+    def test_only_the_pinned_core_gets_an_install_hint(self):
+        for version,expected in [('310.34','4 → 3'),('310.35','仅提示')]:
+            with self.subTest(version=version):
+                t.write_json(self.folder/'updates.json',{'core':version})
+                hint=t.version_lines()[1]
+                self.assertIn(expected,hint)
+                self.assertIn('Wire v2',hint)
+
     def test_verified_download_handed_to_local_update(self):
         def install(*, source):
             self.assertEqual(source.read_bytes(), SCRIPT)

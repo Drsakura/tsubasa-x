@@ -79,10 +79,42 @@ class Devices(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.cmd('link','--device','02','--enhanced')
         link=urlsplit(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(link.geturl(),t.link(d,'02'))
+        self.assertEqual(parse_qs(link.query)['ip'],['10.9.0.3/24'])
         self.assertEqual(parse_qs(link.query)['tun'],['10.9.0.3/24'])
         self.assertEqual(parse_qs(link.query)['paths'],['4'])
         self.assertIn('10.9.0.3/24',err.getvalue())
         self.assertNotIn(link.username,err.getvalue())
+
+    def test_default_link_qr_and_toml_agree_on_device(self):
+        d=self.add()
+        uri=t.link(d,'02')
+        self.assertEqual(parse_qs(urlsplit(uri).query),{
+            'transport':['udp'],'obfs':['tls'],'ip':['10.9.0.3/24'],
+            'tun':['10.9.0.3/24'],'paths':['4'],'fec':['true']})
+        self.assertIn(uri,t.client(d,'02'))
+        with contextlib.redirect_stderr(io.StringIO()) as err,patch.object(t.shutil,'which',return_value='qrencode'),patch.object(t.subprocess,'run') as qr:
+            self.cmd('link','--device','02')
+            self.cmd('qr','--device','02')
+        self.assertEqual(self.out.getvalue().splitlines()[-1],uri)
+        self.assertEqual(qr.call_args.kwargs['input'],uri)
+        self.assertNotIn(uri,str(qr.call_args.args))
+        self.assertIn('默认 1 路',err.getvalue())
+
+    def test_marmot_false_and_paths_limit_are_explicit(self):
+        d=t.as_multi({**legacy('03'),'fec':False},paths=16)
+        params=parse_qs(urlsplit(t.link(d)).query)
+        self.assertEqual(params['fec'],['false'])
+        self.assertEqual(params['paths'],['16'])
+        self.assertEqual(params['ip'],['10.90.3.2/24'])
+        self.assertEqual(params['ip'],params['tun'])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            t.show_export(d,'link')
+        self.assertIn('最多导入 8 路',err.getvalue())
+        self.assertIn('关闭了 FEC',err.getvalue())
+
+    def test_v1_link_stays_unchanged(self):
+        self.assertEqual(urlsplit(t.link(line())).query,'transport=udp&obfs=tls')
 
     def test_privacy(self):
         d=self.add()
@@ -234,34 +266,108 @@ class Devices(unittest.TestCase):
                 thread.join(2)
         self.assertEqual(requests,[b'GET /v1/users HTTP/1.1',b'POST /v1/reload HTTP/1.1'])
 
-    def migration(self,rc=False,active=False,old=None):
+    def migration(self,rc=False,active=False,old=None,version=t.OLD_CORE):
         t.drop_files('01')
         old=old or line()
-        t.select_core(t.OLD_CORE)
+        t.select_core(version)
         t.OPENRC=rc
         t.persist(old)
-        t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(b'v1')
+        t.CORE.parent.mkdir(parents=True); t.CORE.write_bytes(version.encode())
         t.LEGACY_BIN.write_bytes(t.alias_script().encode())
         if rc:
             t.INIT_DIR.mkdir(); t.atomic(t.init_path('01'),t.openrc_script('01'))
         else: t.atomic(t.UNIT,t.SERVICE)
-        t.write_json(self.root/'installed.json',dict(core=t.OLD_CORE,version=t.VERSION,init='openrc' if rc else 'systemd',arch='amd64'))
+        t.write_json(self.root/'installed.json',dict(core=version,version=t.VERSION,init='openrc' if rc else 'systemd',arch='amd64'))
         t.run.side_effect=None
         t.state_of.return_value='active' if active else 'inactive'
         self.stack.enter_context(patch.object(t.platform,'machine',return_value='x86_64'))
-        self.stack.enter_context(patch.object(t,'BINARY_HASHES',{t.TARGET_CORE:{'amd64':t.digest(b'v2')},t.OLD_CORE:{'amd64':t.digest(b'v1')}}))
-        self.stack.enter_context(patch.object(t,'download',return_value=b'v2'))
+        self.stack.enter_context(patch.object(t,'BINARY_HASHES',{v:{'amd64':t.digest(v.encode())} for v in (t.OLD_CORE,*t.WIRE_V2)}))
+        self.stack.enter_context(patch.object(t,'download',return_value=t.TARGET_CORE.encode()))
         self.stack.enter_context(patch.object(t,'verify_core'))
         self.stack.enter_context(patch.object(t,'stop'))
         self.stack.enter_context(patch.object(t,'start'))
+
+    def test_beta1_rolling_update_preserves_every_device_and_current_edits(self):
+        d=self.add()
+        d['devices'][0]['enabled']=False
+        d.update(paths=8,mbps=200,ports='17000-17007')
+        self.migration(active=True,old=d,version=t.PREVIOUS_CORE)
+        files=[t.BASE/'01.json',t.BASE/'01.toml',t.peer_path('01')]
+        before=[f.read_bytes() for f in files]
+        with patch.object(t,'persist',side_effect=AssertionError('must not regenerate device data')):
+            self.cmd('upgrade-core')
+        self.assertEqual([f.read_bytes() for f in files],before)
+        self.assertEqual(t.get(1),d)
+        self.assertIn('310.34',t.UNIT.read_text(encoding='utf8'))
+        self.assertNotIn('破坏性更新',self.out.getvalue())
+        self.assertEqual(t.CORE_VERSION,t.TARGET_CORE)
+        self.assertFalse(self.cmd('upgrade-core'))
+        t.download.assert_called_once()
+        updated=copy.deepcopy(d); updated['devices'][1]['name']='改名后';t.persist(updated)
+        self.cmd('rollback-core')
+        self.assertEqual(t.CORE_VERSION,t.PREVIOUS_CORE)
+        self.assertEqual(t.get(1),updated)
+        t.in_sync(updated)
+        self.assertEqual(t.start.call_count,2)
+        self.assertRaisesRegex(t.Error,'没有旧核心',self.cmd,'rollback-core')
+
+    def test_beta1_openrc_keeps_stopped_and_v1_rollback_guard(self):
+        self.migration(rc=True,old=self.d,version=t.PREVIOUS_CORE)
+        marker=t.BASE/'installed.json'
+        t.write_json(marker,{**t.read_json(marker),'core_rollback':t.record_fingerprint(self.d)})
+        p=t.LIB/t.OLD_CORE/'tsubasa-tun';p.parent.mkdir();p.write_bytes(t.OLD_CORE.encode())
+        self.cmd('upgrade-core'); t.check_init('01')
+        self.assertEqual(t.read_json(marker)['previous_v2'],t.PREVIOUS_CORE)
+        self.cmd('rollback-core'); t.check_init('01')
+        self.assertEqual(t.CORE_VERSION,t.PREVIOUS_CORE)
+        self.cmd('rollback-core'); t.check_init('01')
+        self.assertEqual(t.CORE_VERSION,t.OLD_CORE)
+        self.assertEqual(t.get(1),line())
+        t.start.assert_not_called();t.run.assert_not_called()
+
+    def test_beta1_failed_upgrade_restores_service_and_metadata(self):
+        d=self.add(); self.migration(active=True,old=d,version=t.PREVIOUS_CORE)
+        original=t.read_json(t.BASE/'installed.json')
+        t.start.side_effect=[t.Error('new core not healthy'),None]
+        self.assertRaisesRegex(t.Error,'已恢复 310.29',self.cmd,'upgrade-core')
+        self.assertEqual(t.CORE_VERSION,t.PREVIOUS_CORE)
+        self.assertEqual(t.read_json(t.BASE/'installed.json'),original)
+        self.assertIn('310.29',t.UNIT.read_text(encoding='utf8'))
+        t.in_sync(d);self.assertEqual(t.get(1),d)
+        self.assertEqual(t.start.call_count,2)
+
+    def test_beta1_backup_and_new_node_still_use_multi(self):
+        t.select_core(t.PREVIOUS_CORE)
+        d=self.add(); snapshot=t.backup(); t.drop_files('01')
+        self.assertIn('devices',t.new_line('test','node.example','17000'))
+        self.assertIn('Wire v2',t.version_lines()[1])
+        t.select_core(t.TARGET_CORE)
+        t.restore(snapshot); t.in_sync(d)
+        self.assertEqual(t.get(1),d)
+
+    def test_untrusted_rollback_target_cannot_select_a_path(self):
+        self.migration(old=self.d,version=t.TARGET_CORE)
+        marker=t.BASE/'installed.json'
+        t.write_json(marker,{**t.read_json(marker),'previous_v2':'../other'})
+        self.assertRaisesRegex(t.Error,'记录无效',self.cmd,'rollback-core')
+        t.verify_core.assert_not_called();t.stop.assert_not_called()
+
+    def test_no_rollback_to_modified_v2_core(self):
+        self.migration(old=self.d,version=t.PREVIOUS_CORE)
+        old=t.CORE; self.cmd('upgrade-core');old.write_bytes(b'unexpected')
+        t.stop.reset_mock()
+        self.assertRaisesRegex(t.Error,'原核心缺失或有变化',self.cmd,'rollback-core')
+        t.stop.assert_not_called()
+        self.assertEqual(t.CORE_VERSION,t.TARGET_CORE)
 
     def test_migration_and_rollback_preserve_credentials(self):
         self.migration(active=True)
         original=t.UNIT.read_bytes()
         self.cmd('upgrade-core')
         self.assertEqual(t.get(1),self.d)
-        self.assertIn(b'310.29',t.UNIT.read_bytes())
-        self.assertEqual(t.link(line()),t.link(t.get(1)))
+        self.assertIn(b'310.34',t.UNIT.read_bytes())
+        self.assertEqual(urlsplit(t.link(line())).netloc,urlsplit(t.link(t.get(1))).netloc)
+        self.assertEqual(parse_qs(urlsplit(t.link(t.get(1))).query)['ip'],['10.9.0.2/24'])
         self.assertNotIn(line()['key'],(self.root/'installed.json').read_text(encoding='utf8'))
         self.cmd('rollback-core')
         self.assertEqual(t.UNIT.read_bytes(),original)
