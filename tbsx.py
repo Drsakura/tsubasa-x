@@ -5,6 +5,8 @@ import argparse
 import ast
 import contextlib
 import copy
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import http.client
@@ -18,6 +20,8 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -1321,6 +1325,11 @@ def install(args):
             run('systemctl','daemon-reload')
         raise
     print(paint('  ✓ 安装完成','32')+'   管理命令：tbsx')
+    try:
+        clock_report = assess_clock(offline=bool(args.archive) or bool(getattr(args,'offline',False)))
+        print_clock_report(clock_report, compact=True)
+    except Exception:
+        print('  时间检查暂不可用，可运行 tbsx clock status 单独检查。')
     if args.bbr:
         try:
             bbr('auto')
@@ -1666,6 +1675,524 @@ def device_action(a):
 
 TCP = 'net.ipv4.tcp_congestion_control'
 QUEUE = 'net.core.default_qdisc'
+
+
+# Clock diagnostics: read-only evidence collection, assessment, and formatting.
+CLOCK_HTTPS_URLS = (
+    'https://www.cloudflare.com/',
+    'https://www.google.com/generate_204',
+    'https://www.apple.com/library/test/success.html',
+)
+CLOCK_WARN_SEC = 90.0
+CLOCK_MAX_SEC = 120.0
+CLOCK_VERIFIED_CORES = frozenset((OLD_CORE, PREVIOUS_CORE, TARGET_CORE))
+
+
+def _clock_now():
+    return time.time(), time.monotonic()
+
+
+def _clock_tz_name():
+    try:
+        tz = datetime.now().astimezone().tzname() or ''
+        off = datetime.now().astimezone().strftime('%z')
+        if off and len(off) == 5:
+            off = off[:3] + ':' + off[3:]
+        return f'{tz} (UTC{off})'.strip() if tz else f'UTC{off}'
+    except Exception:
+        return '未知'
+
+
+def _probe_cmd(*args, timeout=5):
+    try:
+        p = subprocess.run([str(x) for x in args], capture_output=True, text=True,
+                           errors='replace', timeout=timeout, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError):
+        return -1, '', ''
+
+
+def _service_state(name):
+    if OPENRC:
+        unit = INIT_DIR / name
+        if not unit.exists():
+            return False, False
+        rc, out, _ = _probe_cmd('rc-service', name, 'status', timeout=5)
+        return True, rc == 0 or 'started' in out.lower()
+    if not shutil.which('systemctl'):
+        return False, False
+    rc, out, _ = _probe_cmd('systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', '--value', name, timeout=5)
+    if rc != 0:
+        return False, False
+    lines = [x.strip() for x in out.splitlines()]
+    load = lines[0] if lines else ''
+    active = lines[1] if len(lines) > 1 else ''
+    installed = load not in ('', 'not-found')
+    return installed, active == 'active'
+
+
+def _parse_chrony_tracking(text):
+    info = {}
+    for line in text.splitlines():
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        info[k.strip()] = v.strip()
+    ref = info.get('Reference ID', '')
+    stratum_raw = info.get('Stratum', '')
+    leap = info.get('Leap status', '')
+    sys_time = info.get('System time', '')
+    ref_time = info.get('Ref time (UTC)', '')
+    if not sys_time:
+        return None
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s+seconds\s+(fast|slow)\s+of\s+NTP\s+time', sys_time)
+    if not m:
+        return None
+    mag = float(m.group(1))
+    offset = mag if m.group(2) == 'fast' else -mag
+    try:
+        stratum = int(stratum_raw.split()[0])
+    except (ValueError, IndexError):
+        stratum = 0
+    # Reject unsynced, stratum 0/16, local ref, or stale/invalid leap.
+    local_ref = ref.startswith('7F7F0101') or '(LOCAL' in ref.upper() or ref.startswith('00000000')
+    leap_ok = leap.lower() in ('normal', 'insert second', 'delete second')
+    stale = False
+    if ref_time:
+        try:
+            # Format: Thu Dec 24 15:40:00 2026
+            dt = datetime.strptime(ref_time, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
+            wall, _ = _clock_now()
+            if abs(wall - dt.timestamp()) > 86400 * 7:
+                stale = True
+        except ValueError:
+            pass
+    usable = (not local_ref) and leap_ok and (1 <= stratum <= 15) and (not stale)
+    return {
+        'offset': offset,
+        'usable': usable,
+        'ref': ref,
+        'stratum': stratum,
+        'leap': leap,
+        'stale': stale,
+        'local_ref': local_ref,
+    }
+
+
+def _parse_chrony_sources(text):
+    selected = []
+    total = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(('MS ', '==')):
+            continue
+        if len(s) >= 2 and s[0] in '^=#':
+            total += 1
+            if s[1] == '*':
+                parts = s.split()
+                name = parts[1] if len(parts) > 1 else s[2:]
+                selected.append((s[0], name))
+    external_selected = [name for kind, name in selected if kind != '#' and not name.startswith('127.')]
+    return {'total': total, 'selected': external_selected}
+
+
+def _parse_timedatectl(text):
+    kv = {}
+    for line in text.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            kv[k.strip()] = v.strip()
+    synced = kv.get('NTPSynchronized', '').lower() == 'yes'
+    ntp = kv.get('NTP', '').lower() == 'yes'
+    return {'synced': synced, 'ntp': ntp, 'raw': kv}
+
+
+def _parse_timesync_status(text):
+    m = re.search(r'Offset:\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(us|ms|s|min|h)\b', text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    scale = {'us': 1e-6, 'ms': 1e-3, 's': 1.0, 'min': 60.0, 'h': 3600.0}[unit]
+    # timesyncd Offset is (remote - local) in systemd; negate so positive = local fast.
+    return -(val * scale)
+
+
+def _parse_ntpq_peers(text):
+    for line in text.splitlines():
+        if line.startswith('*'):
+            parts = line.split()
+            if len(parts) >= 9:
+                remote = parts[0][1:]
+                if remote.startswith(('127.', 'LOCAL')):
+                    continue
+                try:
+                    # ntpq offset is in milliseconds, (remote - local); negate so positive = local fast.
+                    off_ms = float(parts[8])
+                    return {'remote': remote, 'offset': -(off_ms / 1000.0)}
+                except ValueError:
+                    continue
+    return None
+
+
+def collect_local_clock():
+    candidates = ('chronyd', 'chrony', 'systemd-timesyncd', 'ntpd', 'ntp', 'openntpd', 'ntpsec')
+    installed = []
+    running_svcs = []
+    seen_family = set()
+    for name in candidates:
+        fam = 'chrony' if name.startswith('chrony') else 'ntpd' if name in ('ntpd', 'ntp', 'ntpsec') else name
+        if fam in seen_family:
+            continue
+        inst, act = _service_state(name)
+        if inst or act:
+            seen_family.add(fam)
+            installed.append(name)
+            if act:
+                running_svcs.append(name)
+
+    local_offset = None
+    local_uncertainty = 0.0
+    local_source = ''
+    local_synced = False
+    notes = []
+
+    # 1. chronyc (preferred)
+    if shutil.which('chronyc'):
+        rc_t, out_t, _ = _probe_cmd('chronyc', '-n', 'tracking', timeout=3)
+        rc_s, out_s, _ = _probe_cmd('chronyc', '-n', 'sources', timeout=3)
+        if rc_t == 0:
+            tr = _parse_chrony_tracking(out_t)
+            src = _parse_chrony_sources(out_s) if rc_s == 0 else {'total': 0, 'selected': []}
+            if tr and tr['usable'] and src['selected']:
+                local_offset = tr['offset']
+                local_uncertainty = 0.5
+                local_source = f"chrony（外部源 {src['selected'][0]}）"
+                local_synced = True
+            elif tr:
+                if not src['selected']:
+                    notes.append('chrony 已运行但尚未选中有效外部时间源')
+                elif tr['local_ref']:
+                    notes.append('chrony 当前仅使用本地参考源')
+                elif tr['stale']:
+                    notes.append('chrony 最近同步时间明显过期')
+                else:
+                    notes.append(f"chrony 跟踪状态不可用（Leap: {tr['leap'] or '未知'}）")
+
+    # 2. systemd-timesyncd / timedatectl
+    if local_offset is None and shutil.which('timedatectl'):
+        rc, out, _ = _probe_cmd('timedatectl', 'show', timeout=3)
+        if rc == 0:
+            td = _parse_timedatectl(out)
+            if td['synced']:
+                local_synced = True
+                rc2, out2, _ = _probe_cmd('timedatectl', 'timesync-status', timeout=3)
+                off = _parse_timesync_status(out2) if rc2 == 0 else None
+                if off is not None:
+                    local_offset = off
+                    local_uncertainty = 1.0
+                    local_source = 'systemd-timesyncd'
+                else:
+                    notes.append('timedatectl 显示已同步，但缺少可验证的具体偏差数值')
+            elif td['ntp']:
+                notes.append('systemd 时间同步已启用但尚未完成同步')
+
+    # 3. ntpq (ntpd / ntpsec)
+    if local_offset is None and shutil.which('ntpq'):
+        rc, out, _ = _probe_cmd('ntpq', '-pn', timeout=3)
+        if rc == 0:
+            peer = _parse_ntpq_peers(out)
+            if peer:
+                local_offset = peer['offset']
+                local_uncertainty = 0.5
+                local_source = f"ntpd（外部源 {peer['remote']}）"
+                local_synced = True
+            elif any(s in ('ntpd', 'ntp', 'ntpsec') for s in running_svcs):
+                notes.append('ntpd 已运行但尚未选中有效外部时间源')
+
+    return {
+        'installed': installed,
+        'running': running_svcs,
+        'synced': local_synced,
+        'offset': local_offset,
+        'uncertainty': local_uncertainty,
+        'source': local_source,
+        'notes': notes,
+    }
+
+
+def _https_head_sample(url, timeout=2.0):
+    u = urlsplit(url)
+    host = u.hostname
+    port = u.port or 443
+    path = u.path or '/'
+    if u.query:
+        path += '?' + u.query
+    ctx = ssl.create_default_context()
+    w0, m0 = _clock_now()
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    try:
+        conn.request('HEAD', path, headers={
+            'Host': host,
+            'User-Agent': 'Tsubasa-X/' + VERSION,
+            'Cache-Control': 'no-cache, no-store, max-age=0',
+            'Pragma': 'no-cache',
+            'Connection': 'close',
+        })
+        resp = conn.getresponse()
+        resp.read(0)
+        w1, m1 = _clock_now()
+        status = resp.status
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+    rtt = m1 - m0
+    if rtt < 0 or rtt > 3.5:
+        return {'url': url, 'ok': False, 'reason': 'rtt'}
+    # Detect wall-clock jump during sampling.
+    if abs((w1 - w0) - rtt) > 1.5:
+        return {'url': url, 'ok': False, 'reason': 'jump'}
+    # Reject redirects, error pages, or obvious cached responses.
+    if status >= 400 or 300 <= status < 400:
+        return {'url': url, 'ok': False, 'reason': f'http-{status}'}
+    age_raw = headers.get('age', '').strip()
+    if age_raw:
+        try:
+            if float(age_raw) > 2.0:
+                return {'url': url, 'ok': False, 'reason': 'cached'}
+        except ValueError:
+            pass
+    date_hdr = headers.get('date', '').strip()
+    if not date_hdr:
+        return {'url': url, 'ok': False, 'reason': 'no-date'}
+    try:
+        dt = parsedate_to_datetime(date_hdr)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        remote_ts = dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return {'url': url, 'ok': False, 'reason': 'bad-date'}
+    mid = (w0 + w1) / 2.0
+    return {
+        'url': url,
+        'ok': True,
+        'offset': mid - remote_ts,
+        'rtt': rtt,
+    }
+
+
+def probe_https_clock(urls=CLOCK_HTTPS_URLS, per_timeout=2.0, total_timeout=3.8):
+    results = [None] * len(urls)
+    done_events = [threading.Event() for _ in urls]
+
+    def worker(idx, url):
+        try:
+            results[idx] = _https_head_sample(url, timeout=per_timeout)
+        except ssl.SSLError:
+            results[idx] = {'url': url, 'ok': False, 'reason': 'tls'}
+        except (OSError, http.client.HTTPException, ValueError):
+            results[idx] = {'url': url, 'ok': False, 'reason': 'net'}
+        finally:
+            done_events[idx].set()
+
+    deadline = time.monotonic() + total_timeout
+    for idx, url in enumerate(urls):
+        t = threading.Thread(target=worker, args=(idx, url), daemon=True)
+        t.start()
+    # Wait up to total_timeout without blocking indefinitely on stuck DNS resolvers.
+    for ev in done_events:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        ev.wait(rem)
+
+    samples = []
+    errors = []
+    for idx, url in enumerate(urls):
+        res = results[idx]
+        if res is None:
+            errors.append((url, 'timeout'))
+        elif res.get('ok'):
+            samples.append(res)
+        else:
+            errors.append((url, res.get('reason', 'err')))
+    return samples, errors
+
+
+def _cluster_https_samples(samples, agree_sec=3.0):
+    if not samples:
+        return None, 0.0, 0, 'unreachable'
+    if len(samples) == 1:
+        s = samples[0]
+        unc = 1.0 + s['rtt'] / 2.0
+        return s['offset'], unc, 1, 'single'
+    # Find largest subset where max - min <= agree_sec.
+    ordered = sorted(samples, key=lambda x: x['offset'])
+    best = []
+    for i in range(len(ordered)):
+        group = [x for x in ordered[i:] if x['offset'] - ordered[i]['offset'] <= agree_sec]
+        if len(group) > len(best):
+            best = group
+    if len(best) < 2:
+        return None, 0.0, len(samples), 'conflict'
+    offs = [x['offset'] for x in best]
+    med = statistics.median(offs)
+    spread = (max(offs) - min(offs)) / 2.0
+    max_half_rtt = max(x['rtt'] for x in best) / 2.0
+    unc = 1.0 + max_half_rtt + spread
+    return med, unc, len(best), 'agreed'
+
+
+def classify_clock_offset(offset, uncertainty, core_version=None):
+    cv = core_version or CORE_VERSION
+    if cv not in CLOCK_VERIFIED_CORES:
+        return 'unknown', f'未知 · 核心 {cv} 的握手时间容差未经本工具核实'
+    if offset is None:
+        return 'unknown', '未知 · 缺少可信的时间偏差证据'
+    mag = abs(offset)
+    lo = max(0.0, mag - uncertainty)
+    hi = mag + uncertainty
+    if lo > CLOCK_MAX_SEC:
+        return 'critical', f'严重 · 当前核心允许两端相差最多 {int(CLOCK_MAX_SEC)} 秒'
+    if mag >= CLOCK_WARN_SEC or hi >= CLOCK_WARN_SEC:
+        return 'warn', f'预警 · 接近或触及 {int(CLOCK_WARN_SEC)}/{int(CLOCK_MAX_SEC)} 秒边界'
+    return 'ok', f'正常 · 在当前核心 {int(CLOCK_MAX_SEC)} 秒容差范围内'
+
+
+def assess_clock(*, offline=False, force_external=False):
+    wall, _ = _clock_now()
+    utc_text = datetime.fromtimestamp(wall, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    tz_text = _clock_tz_name()
+    local = collect_local_clock()
+
+    https_samples, https_errors = [], []
+    https_status = 'skipped'
+    https_offset = None
+    https_unc = 0.0
+    https_count = 0
+
+    need_https = (not offline) and (local['offset'] is None or force_external)
+    if need_https:
+        https_samples, https_errors = probe_https_clock()
+        https_offset, https_unc, https_count, https_status = _cluster_https_samples(https_samples)
+
+    offset = None
+    uncertainty = 0.0
+    confidence = 'unknown'
+    source_desc = ''
+    conflict = False
+    notes = list(local['notes'])
+
+    if local['offset'] is not None:
+        if https_status == 'agreed' and abs(local['offset'] - https_offset) > max(5.0, local['uncertainty'] + https_unc + 3.0):
+            conflict = True
+            confidence = 'conflict'
+            source_desc = f"本地 {local['source']} 与 {https_count} 个 HTTPS 来源冲突"
+            notes.append(f"本地估计 {local['offset']:+.1f}s，外部参考 {https_offset:+.1f}s，请人工复核")
+        else:
+            offset = local['offset']
+            uncertainty = local['uncertainty']
+            confidence = 'high'
+            source_desc = local['source']
+    elif https_status == 'agreed':
+        offset = https_offset
+        uncertainty = https_unc
+        confidence = 'high'
+        source_desc = f'{https_count} 个 HTTPS 来源一致'
+    elif https_status == 'single':
+        confidence = 'low'
+        source_desc = f'仅 1 个 HTTPS 来源可用（约 {https_offset:+.0f} 秒，可信度不足）'
+    elif https_status == 'conflict':
+        conflict = True
+        confidence = 'conflict'
+        source_desc = f'{https_count} 个 HTTPS 来源结果冲突'
+    elif need_https:
+        if any(r == 'tls' for _, r in https_errors):
+            notes.append('HTTPS 探测遇到 TLS 证书校验错误（系统时间偏差过大也可能导致证书时间校验失败）')
+        source_desc = '无法获取外部参考时间'
+    else:
+        source_desc = '离线模式，未进行外部探测' if offline else '缺少本地偏差数值'
+
+    level, risk_text = classify_clock_offset(offset, uncertainty)
+    if conflict:
+        level = 'unknown'
+        risk_text = '未知 · 本地与外部时间参考存在冲突，请复核'
+    elif confidence == 'low':
+        level = 'unknown'
+        risk_text = '未知 · 仅单个外部来源，证据不足'
+
+    if not local['running']:
+        sync_text = '未检测到运行中的同步服务' + (f"（已安装未运行：{', '.join(local['installed'])}）" if local['installed'] else '')
+    else:
+        sync_text = f"运行中：{', '.join(local['running'])}" + (' · 已同步' if local['synced'] else ' · 未确认同步')
+
+    if offset is None:
+        offset_text = f'未知（{source_desc}）'
+    else:
+        direction = '快' if offset > 0 else '慢'
+        mag = abs(offset)
+        if mag < 1.0:
+            offset_text = f'偏差小于 1 秒（{source_desc}）'
+        else:
+            approx = '约 ' if 'HTTPS' in source_desc else ''
+            offset_text = f'本机{direction}{approx}{mag:.0f} 秒（{source_desc}）'
+
+    if level == 'critical':
+        advice = '运行 tbsx clock fix，校时后用原节点重新连接'
+    elif level == 'warn':
+        advice = '建议尽快复核系统时间，必要时运行 tbsx clock fix'
+    elif level == 'ok' and not local['running']:
+        advice = '当前时间偏差正常，但缺少持续时间同步服务，建议按需运行 tbsx clock fix'
+    elif level == 'ok':
+        advice = '无需调整系统时间'
+    else:
+        advice = '无法确认偏差；可检查网络或运行 timedatectl / chronyc tracking 复核'
+
+    return {
+        'utc': utc_text,
+        'tz': tz_text,
+        'sync_text': sync_text,
+        'offset': offset,
+        'uncertainty': uncertainty,
+        'offset_text': offset_text,
+        'confidence': confidence,
+        'level': level,
+        'risk_text': risk_text,
+        'advice': advice,
+        'notes': notes,
+        'local': local,
+        'offline': offline,
+    }
+
+
+def print_clock_report(report, *, compact=False):
+    color = {'ok': '32', 'warn': '33', 'critical': '1;31', 'unknown': '33'}.get(report['level'], '33')
+    if compact:
+        print(f"  系统时间    {report['utc']}  ·  {report['tz']}")
+        print(f"  偏差估计    {report['offset_text']}")
+        print('  握手风险    ' + paint(report['risk_text'], color))
+        if report['level'] != 'ok' or not report['local']['running']:
+            print(f"  建议        {report['advice']}")
+        return
+    print(f"  系统时间    {report['utc']}  （时区：{report['tz']}）")
+    print(f"  时间同步    {report['sync_text']}")
+    print(f"  偏差估计    {report['offset_text']}")
+    print('  握手风险    ' + paint(report['risk_text'], color))
+    for n in report['notes']:
+        print(f'  说明        {n}')
+    print(f"  建议        {report['advice']}")
+    print('  检查范围    未测量客户端时钟，未验证云安全组和实际握手')
+
+
+def clock_status(offline=False, strict=False):
+    with working('检查系统时间与同步状态'):
+        report = assess_clock(offline=offline)
+    print_clock_report(report)
+    if strict and report['level'] in ('warn', 'critical', 'unknown'):
+        raise Error(f"时钟状态未通过严格检查：{report['risk_text']}")
+    return report
 
 
 def bbr_version():
@@ -2072,6 +2599,10 @@ def dispatch(a):
         return update_ui()
     if cmd == 'install':
         return install(a)
+    if cmd == 'clock':
+        if a.action == 'status':
+            return clock_status(offline=getattr(a,'offline',False), strict=getattr(a,'strict',False))
+        raise Error('时间自动修复功能尚未启用，请使用 tbsx clock status 查看当前状态。')
     need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
     if cmd=='device':
         return device_action(a)
@@ -2118,14 +2649,23 @@ def dispatch(a):
     if cmd == 'uninstall':
         return uninstall()
     if cmd == 'doctor':
-        preflight()
+        try:
+            preflight()
+        except FAILURES:
+            print('  基础预检未通过；下方为当前系统时间诊断（也可单独运行 tbsx clock status）：')
+            with contextlib.suppress(Exception):
+                clock_status(offline=getattr(a,'offline',False))
+            raise
         print(output(CORE,'-version'), '· 默认出口',wan())
         bbr('status')
+        clock_report = clock_status(offline=getattr(a,'offline',False))
         firewall('check')
         for d in records().values():
             in_sync(d)
             if running(d['id']):
                 healthy(d)
+        if getattr(a,'strict_clock',False) and clock_report['level'] in ('warn','critical','unknown'):
+            raise Error(f"时钟状态未通过严格检查：{clock_report['risk_text']}")
         print('本地检查结束，未验证云安全组和客户端连通性。')
         return
     if a.id is None:
@@ -2227,7 +2767,14 @@ def parser():
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
     sub.add_parser('migrate').add_argument('--rollback',action='store_true',help='还原未经修改的已迁移节点')
-    for cmd in ('doctor','backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
+    doc = sub.add_parser('doctor', help='检查依赖、核心、时钟与防火墙；联网复核会访问 Cloudflare/Google/Apple 的 HTTPS HEAD，可加 --offline 关闭')
+    doc.add_argument('--offline', action='store_true', help='仅检查本机时钟与同步服务，不发起外部 HTTPS 探测')
+    doc.add_argument('--strict-clock', action='store_true', help='时钟预警、严重或未知时返回非零退出码')
+    clk = sub.add_parser('clock', help='系统时间诊断与修复；联网复核访问 cloudflare.com、google.com、apple.com，可加 --offline 关闭').add_subparsers(dest='action', required=True)
+    clk_st = clk.add_parser('status', help='只读检查系统时间与握手风险')
+    clk_st.add_argument('--offline', action='store_true', help='仅读取本机状态，不发起外部 HTTPS 探测')
+    clk_st.add_argument('--strict', action='store_true', help='时钟非正常时返回非零退出码')
+    for cmd in ('backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
         sub.add_parser(cmd)
     return p
 
@@ -2238,7 +2785,7 @@ def execute(a):
         need(os.getenv('RC_SVCNAME') == service(a.id) if OPENRC else os.getenv('INVOCATION_ID'), '内部命令仅供服务管理器调用')
         with lock('network',wait=True):
             return net_up(get(a.id)) if a.cmd=='_up' else net_down(a.id)
-    if a.cmd == 'log':
+    if a.cmd == 'log' or (a.cmd == 'clock' and getattr(a,'action',None) == 'status'):
         return dispatch(a)
     with lock('manager'):
         if a.cmd not in ('update-ui','install') and (BASE/'installed.json').exists():
@@ -2300,7 +2847,7 @@ def menu_choices(section, rows, d):
                 '5':('回滚管理脚本','rollback-ui')}
     return {'1':('备份配置','backup'), '2':('恢复配置','restore'), '3':('系统诊断','doctor'),
             '4':('检查防火墙','firewall check'), '5':('修复防火墙','firewall fix'),
-            '6':('卸载 Tsubasa-X','uninstall')}
+            '6':('卸载 Tsubasa-X','uninstall'), '7':('时间同步','clock status')}
 
 
 def menu_system():
@@ -2506,6 +3053,11 @@ def main():
         select_core(read_json(BASE/'installed.json')['core'])
     p = parser()
     a = p.parse_args()
+    if a.cmd == 'clock' and getattr(a,'action',None) == 'status':
+        os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+        os.environ['LC_ALL'] = 'C.UTF-8'
+        execute(a)
+        return
     need(sys.platform == 'linux' and os.geteuid()==0, '请在 Linux VPS 使用 sudo 或 root 运行')
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['LC_ALL'] = 'C.UTF-8'
