@@ -51,8 +51,9 @@ class MenuTests(unittest.TestCase):
 
     def test_create_when_empty(self):
         self.rows.clear()
-        self.assertIn('创建节点',self.select('1','1','','0','0'))
+        self.assertIn('创建节点',self.select('1','','0'))
         self.parse.assert_called_once_with(['add'])
+        self.assertTrue(self.execute.call_args.args[0].interactive)
 
     def test_explicit_confirmation(self):
         with patch('builtins.input',return_value=''):

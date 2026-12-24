@@ -176,6 +176,35 @@ class Tests(unittest.TestCase):
         self.assertFalse(t.BIN.exists())
         self.assertFalse(t.LEGACY_BIN.exists())
 
+    def test_install_only_defers_all_node_questions_to_menu(self):
+        args=t.parser().parse_args(['install','--install-only'])
+        ok=subprocess.CompletedProcess([],0,'','')
+        with patch.object(t,'preflight'),patch.object(t.platform,'machine',return_value='x86_64'),\
+             patch.object(t.shutil,'which',return_value=None),patch.object(t,'download',return_value=b'core'),\
+             patch.object(t,'verify_core'),patch.object(t,'run',return_value=ok),\
+             patch('builtins.input',side_effect=AssertionError('unexpected setup prompt')),patch.object(t,'change') as change:
+            t.install(args)
+            change.assert_not_called()
+        self.assertFalse(t.records())
+        self.assertEqual(t.read_json(t.BASE/'installed.json')['host'],'')
+        self.assertFalse(list(t.BASE.glob('*.rules')))
+        args=t.parser().parse_args(['add']);args.interactive=True
+        with patch.object(t,'suggested_host',return_value=''),patch.object(t,'change') as change,\
+             patch('builtins.input',side_effect=['node.example.org','我的节点','17000-17003','8','120']):
+            node=t.add(args)
+        change.assert_called_once_with(node)
+        self.assertEqual((node['host'],node['name'],node['ports'],node['paths'],node['mbps']),
+                         ('node.example.org','我的节点','17000-17003',8,120))
+
+    def test_menu_node_cancel_leaves_installation_empty(self):
+        t.write_json(t.BASE/'installed.json',{'host':''})
+        args=t.parser().parse_args(['add']);args.interactive=True
+        with patch.object(t,'suggested_host',return_value='node.example.org'),patch.object(t,'change') as change,\
+             patch.object(t,'confirm',return_value=False),patch('builtins.input',side_effect=['','','17000','','']):
+            self.assertRaisesRegex(t.Error,'未创建节点',t.add,args)
+        change.assert_not_called()
+        self.assertFalse(t.records())
+
     def test_quick_export_skip_deny_or_eof(self):
         with patch.object(t,'interactive_tty',return_value=True), patch.object(t,'confirm',real_confirm):
             for keys in ([''],['0'],['1',''],['3','n'],[EOFError],['1',KeyboardInterrupt]):

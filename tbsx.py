@@ -28,7 +28,7 @@ import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = '0.2.0-beta.2'
+VERSION = '0.2.0-beta.3'
 RC6_SHA256 = '55925744919c653a5d1c2852486942c365c87c4df212a389b5bdb289bb57ba8e'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
@@ -1259,7 +1259,8 @@ def switch_core(rollback=False, archive=None):
 
 
 def install(args):
-    heading('01 / 03    检查服务器')
+    steps = 2 if args.install_only else 3
+    heading(f'01 / 0{steps}    检查服务器')
     with working('检查网卡、服务和防火墙'):
         preflight()
     arch = {'x86_64':'amd64','aarch64':'arm64'}.get(platform.machine())
@@ -1281,15 +1282,18 @@ def install(args):
     need(not records() and not list(BASE.glob('*.toml')), '已有配置，拒绝接管')
     if not args.install_only:
         check_standard_net()
-    host = hostname(args.host.strip()) if args.host else ask_host()
+    host = hostname(args.host.strip()) if args.host else ('' if args.install_only else ask_host())
     args.host = host
     print('\n'+paint('  '+WIRE_WARNING,'1;33'))
     print('  每台 VPS 一个节点 · 设备独立地址和密码 · 推荐 yamabiko 310.34 或 Marmot Android 2.9.28。')
-    print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
+    if args.install_only:
+        print('  安装后在 tbsx 菜单创建节点。创建前不放行端口、不修改转发规则。')
+    else:
+        print('  启动线路会放行 UDP、开启 IPv4 转发并添加 NAT。')
     print('  测试版仅用于授权的非商业网络，不提供租户隔离。\n')
     if not args.accept_rc:
         need(confirm('继续安装 Tsubasa-X 测试版？',default=True), '已取消')
-    heading('02 / 03    安装服务端')
+    heading(f'02 / 0{steps}    安装服务端')
     binary = download(arch, args.archive)
     source = Path(__file__).read_bytes()
     created = []
@@ -1655,7 +1659,7 @@ def device_action(a):
         save_devices(old,d)
     print(f"  已更新设备 {x['id']}  {x['name']}，未重启节点。")
     if a.action in ('add','reset') and x['enabled']:
-        print(f"  设备地址 {x['ip']}/24 · 请使用 tbsx config --device {x['id']} 获取专属配置。")
+        print(f"  设备地址 {x['ip']}/24 · 可在「设备管理与分享」获取专属配置。")
         if getattr(a,'interactive',False):
             quick_export(d,x['id'])
 
@@ -1826,8 +1830,12 @@ def migrate(rollback=False):
 
 def add(args):
     need(not records(), ONE_ONLY)
+    default = read_json(BASE / 'installed.json').get('host')
+    host = args.host or default
+    if not host:
+        need(not args.name or interactive_tty(), '请在 tbsx 菜单中填写服务器地址，或指定 --host')
+        host = ask_host()
     name = args.name or input('  节点备注   [回车自动命名]：').strip()
-    default = read_json(BASE / 'installed.json')['host']
     spec = args.port if args.port is not None else ('' if args.name else input('  UDP 端口或端口段 [回车自动分配连续 4 个]：').strip())
     paths = args.paths
     rate = args.rate
@@ -1837,12 +1845,15 @@ def add(args):
         if rate is None:
             rate = int(input('  共享 Streams 下行上限 Mbps [回车不限]：').strip() or '0')
     need(paths is None or CORE_VERSION in WIRE_V2,'旧核心管理模式暂不支持设置并发路径')
-    d = new_line(name, args.host or default, spec, rate or 0, 4 if paths is None else paths)
+    d = new_line(name, host, spec, rate or 0, 4 if paths is None else paths)
+    if getattr(args,'interactive',False):
+        print(f"\n  {node_name(d)} · UDP {d['ports']} · 创建后自动启动。")
+        need(confirm('放行上述 UDP 端口、启用 IPv4 转发和 NAT 并创建节点？',default=True),'已取消，未创建节点。')
     with working('创建网卡、放行端口并检查监听'):
         change(d)
     print(paint(f"\n  ✓ 节点 {d['id']} 已启动",'32')+'   '+node_name(d))
     print(f"  云安全组请放行 UDP {d['ports']}。")
-    print('  分享链接：tbsx link    完整配置：tbsx config')
+    print('  分享链接、二维码和完整配置可在「设备管理与分享」查看。')
     if 'devices' in d:
         print('  默认设备 01 已创建。其他设备请单独添加，不要共用配置。')
     return d
@@ -2254,7 +2265,10 @@ MENU_CONFIRM = {
 
 def menu_choices(section, rows, d):
     if not section:
-        return {key:(title, key) for key,title in MENU_TITLES.items()}
+        choices = {key:(title, key) for key,title in MENU_TITLES.items()}
+        if not d:
+            choices['1'] = ('创建节点','add')
+        return choices
     if section == '1':
         if not d:
             return {'1':('创建节点','add')}
@@ -2316,7 +2330,7 @@ def menu_overview(section, rows, d):
         return []
     if section == '2':
         if not d:
-            return ['请先在节点管理创建节点。']
+            return ['请先回到主菜单，选 1 创建节点。']
         if 'devices' not in d:
             return ['当前为单设备节点。', '升级说明见「检查更新」。']
         return device_lines(d)
@@ -2467,7 +2481,7 @@ def menu(p):
             try:
                 need(pick in choices,'请输入菜单中的编号。')
                 title,cmd = choices[pick]
-                if not section:
+                if not section and cmd in MENU_TITLES:
                     section,page = pick,0
                     continue
                 if section!='2':

@@ -20,12 +20,14 @@ fi
 [ "$(uname -s)" = Linux ] || fail '请在 Linux VPS 上运行，不是在本地电脑上运行。'
 [ "$(id -u)" = 0 ] || fail '请先切换到 root（sudo -i 或 su -），再粘贴安装命令。'
 if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then exec </dev/tty; fi
+open_menu=no
 if [ "${1:-}" = --update-ui ]; then
     [ "$#" = 1 ] && [ -t 0 ] || fail '菜单更新只能在交互式终端单独执行。'
     if [ ! -f /etc/tsubasa-x/installed.json ] || { [ ! -x /usr/local/bin/tbsx ] && [ ! -x /usr/local/bin/tsux ]; }; then
         fail '未找到旧版管理器。首次安装请去掉 --update-ui。'
     fi
     set -- update-ui
+    open_menu=yes
 else
 if [ "$#" -eq 0 ]; then
     [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
@@ -36,6 +38,10 @@ if [ "$#" -eq 0 ]; then
         echo '检测到旧版 tsux，进入现有管理菜单（不会自动升级）。'
         exec /usr/local/bin/tsux
     fi
+    # The normal one-line entry installs the tools only. All node settings
+    # belong to the installed menu, after the installer releases its lock.
+    set -- --install-only
+    open_menu=yes
 fi
 case "$(uname -m)" in x86_64|aarch64) ;; *) fail '仅支持 x86_64 或 aarch64。';; esac
 if [ -d /run/systemd/system ]; then
@@ -80,7 +86,7 @@ cat > "$work/tbsx.py" <<'TBSX_PY_END'
 '''
 FOOTER = '''TBSX_PY_END
 /usr/bin/python3 -I -B "$work/tbsx.py" "$@"
-if [ "$#" -eq 1 ] && [ -t 0 ]; then /usr/local/bin/tbsx; fi
+if [ "$open_menu" = yes ]; then /usr/local/bin/tbsx; fi
 # stdin now points at the terminal; never read the next keystrokes as shell code.
 exit 0
 }
