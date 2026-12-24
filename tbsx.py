@@ -2399,6 +2399,306 @@ def clock_menu_interactive():
     return False
 
 
+# Temporary read-only connection troubleshooting (tbsx debug).
+_LOG_ALLOW_WORDS = (
+    'tsubasa-tun', 'started', 'listening', 'server', 'multi=', 'peers',
+    'reload', 'session', 'handshake', 'wire protocol', 'timestamp', 'clock',
+    'error', 'failed', 'timeout', 'refused', 'warning',
+)
+
+
+def sanitize_debug_text(text, secrets_list=()):
+    s = str(text or '')
+    for secret in secrets_list:
+        if secret and len(secret) >= 2:
+            s = s.replace(secret, '<redacted>')
+    s = re.sub(r'tsubasa://\S+', 'tsubasa://<redacted>', s)
+    s = re.sub(r'(?i)(password|token|secret|key)\s*[:=]\s*\S+', r'\1=<redacted>', s)
+    s = re.sub(r'\b[0-9a-fA-F]{32,}\b', '<hex>', s)
+    s = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b', '<ip>', s)
+    s = re.sub(r'\[?[0-9a-fA-F:]{3,}\]?(?::\d{1,5})?(?=\s|$|,)', lambda m: '<ip6>' if ':' in m.group(0) and len(m.group(0)) > 5 else m.group(0), s)
+    s = re.sub(r'\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b', '<domain>', s)
+    return s
+
+
+def _read_iface_stats(iface):
+    base = Path('/sys/class/net') / iface / 'statistics'
+    if not base.is_dir():
+        return None
+    out = {}
+    for name in ('rx_packets', 'tx_packets', 'rx_bytes', 'tx_bytes', 'rx_dropped', 'tx_dropped'):
+        try:
+            out[name] = int((base / name).read_text().strip())
+        except (OSError, ValueError):
+            return None
+    return out
+
+
+def _read_fw_input_counter(instance_id):
+    rc, out, _ = _probe_cmd('iptables', '-w', '5', '-t', 'filter', '-L', 'INPUT', '-v', '-n', '-x', timeout=5)
+    if rc != 0:
+        return None
+    tag = f'tsubasa-x:{instance_id}'
+    pkts, byt = 0, 0
+    found = False
+    for line in out.splitlines():
+        if tag in line:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                pkts += int(parts[0])
+                byt += int(parts[1])
+                found = True
+    return {'packets': pkts, 'bytes': byt} if found else None
+
+
+def _read_recent_sanitized_logs(instance_id, d, lines=12):
+    secrets_list = [d.get('name', ''), d.get('host', '')]
+    if 'key' in d:
+        secrets_list.append(d['key'])
+    for dev in d.get('devices', ()):
+        secrets_list.extend((dev.get('name', ''), dev.get('key', ''), dev.get('ip', '')))
+    if OPENRC:
+        log_file = LOG_DIR / (instance_id + '.log')
+        if not log_file.is_file():
+            return []
+        try:
+            raw_lines = log_file.read_text(encoding='utf8', errors='replace').splitlines()[-lines:]
+        except OSError:
+            return []
+    else:
+        rc, out, _ = _probe_cmd('journalctl', '--no-pager', '-u', service(instance_id), '-n', str(lines), '-o', 'cat', timeout=5)
+        if rc != 0:
+            return []
+        raw_lines = out.splitlines()
+    safe = []
+    for line in raw_lines:
+        low = line.lower()
+        if any(w in low for w in _LOG_ALLOW_WORDS):
+            safe.append(sanitize_debug_text(line, secrets_list))
+    return safe[-8:]
+
+
+def _capture_udp_summary(dev, port_range, seconds):
+    if not shutil.which('tcpdump'):
+        return {'available': False, 'reason': '未安装 tcpdump（不会自动安装）'}
+    lo, hi = port_range.start, port_range.stop - 1
+    expr = f'udp port {lo}' if lo == hi else f'udp portrange {lo}-{hi}'
+    cmd = ['tcpdump', '-n', '-q', '-l', '-i', dev, expr]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors='replace', stdin=subprocess.DEVNULL)
+    inbound, outbound = 0, 0
+    port_pat = re.compile(r'\.(\d+)\s*>\s*\S+\.(\d+):')
+    stop_ev = threading.Event()
+
+    def reader():
+        nonlocal inbound, outbound
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                m = port_pat.search(line)
+                if not m:
+                    continue
+                sp, dp = int(m.group(1)), int(m.group(2))
+                if lo <= dp <= hi:
+                    inbound += 1
+                if lo <= sp <= hi:
+                    outbound += 1
+                if stop_ev.is_set():
+                    break
+        except Exception:
+            pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    interrupted = False
+    try:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        stop_ev.set()
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        t.join(timeout=1.5)
+    return {'available': True, 'inbound': inbound, 'outbound': outbound, 'interrupted': interrupted}
+
+
+def _snapshot_debug(d):
+    i = d['id']
+    pid = ''
+    with contextlib.suppress(FAILURES):
+        pid = main_pid(i)
+    users = live_users(d) if 'devices' in d else None
+    sessions = sum(r['sessions'] for r in users.values()) if users is not None else None
+    up = sum(r['bytes_from_client'] for r in users.values()) if users is not None else None
+    down = sum(r['bytes_to_client'] for r in users.values()) if users is not None else None
+    iface = _read_iface_stats(interface(i))
+    fw = _read_fw_input_counter(i)
+    return {
+        'pid': pid,
+        'users': users,
+        'sessions': sessions,
+        'up': up,
+        'down': down,
+        'iface': iface,
+        'fw': fw,
+    }
+
+
+def _classify_debug_observation(before, after, capture):
+    restarted = bool(before['pid'] and after['pid'] and before['pid'] != after['pid'])
+    if restarted:
+        return '无法直接比较（观察期间服务进程发生重启）'
+    # Check session & byte counters if control plane available.
+    if before['up'] is not None and after['up'] is not None:
+        d_up = after['up'] - before['up']
+        d_down = after['down'] - before['down']
+        if d_up < 0 or d_down < 0:
+            return '无法直接比较（统计计数器发生重置）'
+        if after['sessions'] and d_up > 0 and d_down > 0:
+            return '双向业务流量增长'
+        if after['sessions']:
+            return '已有会话，等待业务流量'
+    # If capture ran, use observed UDP direction.
+    if capture and capture.get('available'):
+        in_p, out_p = capture['inbound'], capture['outbound']
+        if in_p == 0:
+            return '观察期未见入站'
+        if out_p == 0:
+            return '有入站未见出站'
+        return '双向 UDP 但未观察到会话'
+    # Without capture, only use firewall INPUT counter to detect zero inbound.
+    if before['fw'] and after['fw']:
+        d_fw = after['fw']['packets'] - before['fw']['packets']
+        if d_fw < 0:
+            return '无法直接比较（防火墙计数发生重置）'
+        if d_fw == 0:
+            return '观察期未见入站（按本机防火墙入站计数）'
+        return '观察期有防火墙入站命中，但未见会话（未开启 --capture，无法确认出站方向）'
+    return '未知（缺少控制接口或抓包依据，无法判断 UDP 方向）'
+
+
+def debug_node(d, *, seconds=30, capture=False, offline=False, interactive=False):
+    need(5 <= seconds <= 300, '观察时长须在 5 至 300 秒之间')
+    i = d['id']
+    if interactive:
+        print('  现在开始观察，请用客户端连接一次并访问网页（按 Ctrl+C 可提前结束）。\n')
+
+    # 1. Start summary
+    try:
+        core_ver = output(CORE, '-version')
+    except FAILURES:
+        core_ver = f'tsubasa-tun {CORE_VERSION}（版本读取失败）'
+    print(f'  核心版本    {core_ver}')
+    clock_rep = assess_clock(offline=offline)
+    print_clock_report(clock_rep, compact=True)
+
+    try:
+        st = state_of(i)
+    except FAILURES as e:
+        st = f'未知（{sanitize_debug_text(e)}）'
+    sync_ok = True
+    try:
+        in_sync(d)
+    except FAILURES:
+        sync_ok = False
+    print(f"  运行状态    实例 {i} · {st} · 配置一致性：{'正常' if sync_ok else '有外部修改'}")
+
+    port_range = ports(d['ports'])
+    try:
+        sockets = occupied()
+        pid = main_pid(i)
+        matched = sum(1 for p in port_range if pid and any(f'pid={pid},' in row for row in sockets.get(p, ())))
+        print(f"  端口监听    UDP {d['ports']} · 归属当前进程 {matched}/{len(port_range)} 个端口（PID: {pid or '无'}）")
+    except FAILURES:
+        print(f"  端口监听    UDP {d['ports']} · 未知")
+
+    if 'devices' not in d:
+        print('  控制接口    旧核心/单设备模式不支持设备统计，已降级为只读基础观察。')
+
+    before = _snapshot_debug(d)
+    cap_result = None
+    interrupted = False
+    if capture:
+        try:
+            dev = wan()
+            cap_result = _capture_udp_summary(dev, port_range, seconds)
+            interrupted = bool(cap_result.get('interrupted'))
+        except FAILURES as e:
+            cap_result = {'available': False, 'reason': sanitize_debug_text(e)}
+    else:
+        try:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        except KeyboardInterrupt:
+            interrupted = True
+
+    after = _snapshot_debug(d)
+    verdict = _classify_debug_observation(before, after, cap_result)
+    restarted = bool(before['pid'] and after['pid'] and before['pid'] != after['pid'])
+
+    print('\n  ── 观察结果' + ('（已由 Ctrl+C 提前结束）' if interrupted else f'（{seconds} 秒）') + ' ──')
+    if before['up'] is not None and after['up'] is not None and not restarted:
+        d_up, d_down = after['up'] - before['up'], after['down'] - before['down']
+        if d_up >= 0 and d_down >= 0:
+            print(f"  本实例会话  观察前 {before['sessions']} → 观察后 {after['sessions']}（当前活跃会话）")
+            print(f"  本实例流量  观察期增量 ↑ {display_bytes(d_up)}  ↓ {display_bytes(d_down)}（本次运行累计 ↑ {display_bytes(after['up'])} ↓ {display_bytes(after['down'])}）")
+        else:
+            print('  本实例流量  无法直接比较（统计计数器重置）')
+    elif restarted:
+        print('  本实例流量  无法直接比较（观察期间服务进程重启）')
+    else:
+        print('  本实例流量  未知（控制接口不可用）')
+
+    if before['iface'] and after['iface'] and not restarted:
+        rx_d = after['iface']['rx_dropped'] - before['iface']['rx_dropped']
+        tx_d = after['iface']['tx_dropped'] - before['iface']['tx_dropped']
+        print(f"  网卡丢包    {interface(i)} 观察期增量 rx_drop={rx_d} tx_drop={tx_d}（接口累计 rx={after['iface']['rx_dropped']} tx={after['iface']['tx_dropped']}）")
+    else:
+        print(f'  网卡丢包    {interface(i)} 未知')
+
+    if before['fw'] and after['fw']:
+        d_pkts = after['fw']['packets'] - before['fw']['packets']
+        if d_pkts >= 0:
+            print(f"  防火墙入站  本实例规则观察期增量 {d_pkts} 包（规则累计 {after['fw']['packets']} 包）")
+        else:
+            print('  防火墙入站  无法直接比较（规则计数重置）')
+    else:
+        print('  防火墙入站  未知')
+
+    if cap_result is not None:
+        if cap_result.get('available'):
+            print(f"  UDP 抓包    观察期汇总：入站 {cap_result['inbound']} 包 · 出站 {cap_result['outbound']} 包（仅计数，不含载荷与地址）")
+        else:
+            print(f"  UDP 抓包    未启用（{cap_result.get('reason', '不可用')}）")
+
+    print(f'  综合判定    {verdict}')
+    if clock_rep['level'] in ('warn', 'critical'):
+        print('  重点提示    检测到系统时间偏差风险，可能直接导致握手超时，请先运行 tbsx clock fix。')
+    print('  判定边界    防火墙命中不等于进程已读包；UDP 双向不等于握手成功；单次超时不能直接认定密钥错误或运营商封锁。')
+
+    logs = _read_recent_sanitized_logs(i, d)
+    if logs:
+        print('\n  最近脱敏日志（白名单过滤）：')
+        for row in logs:
+            print('    ' + row)
+    return {'verdict': verdict, 'clock': clock_rep['level'], 'interrupted': interrupted}
+
+
 def bbr_version():
     path = Path('/sys/module/tcp_bbr/version')
     if path.exists():
@@ -2885,6 +3185,14 @@ def dispatch(a):
     i = d['id']
     if cmd == 'edit':
         edit(d)
+    elif cmd == 'debug':
+        return debug_node(
+            d,
+            seconds=getattr(a, 'seconds', 30),
+            capture=getattr(a, 'capture', False),
+            offline=getattr(a, 'offline', False),
+            interactive=getattr(a, 'interactive', False),
+        )
     elif cmd == 'del':
         need(confirm(f"删除 {i} {d['name']} 并撤销该线路规则？"), '已取消')
         backup()
@@ -2978,6 +3286,11 @@ def parser():
     doc = sub.add_parser('doctor', help='检查依赖、核心、时钟与防火墙；联网复核会访问 Cloudflare/Google/Apple 的 HTTPS HEAD，可加 --offline 关闭')
     doc.add_argument('--offline', action='store_true', help='仅检查本机时钟与同步服务，不发起外部 HTTPS 探测')
     doc.add_argument('--strict-clock', action='store_true', help='时钟预警、严重或未知时返回非零退出码')
+    dbg = sub.add_parser('debug', help='只读临时连接排查（默认不抓包、不写原始日志、输出脱敏）')
+    dbg.add_argument('id', type=ident, nargs='?', help='节点 ID（单节点可省略）')
+    dbg.add_argument('--seconds', type=int, default=30, help='观察时长（5–300 秒，默认 30）')
+    dbg.add_argument('--capture', action='store_true', help='显式启用 tcpdump 限时统计 UDP 入站/出站包数（仅汇总，不输出载荷或地址）')
+    dbg.add_argument('--offline', action='store_true', help='时钟摘要仅检查本机，不发起外部 HTTPS 探测')
     clk = sub.add_parser('clock', help='系统时间诊断与修复；联网复核访问 cloudflare.com、google.com、apple.com，可加 --offline 关闭').add_subparsers(dest='action', required=True)
     clk_st = clk.add_parser('status', help='只读检查系统时间与握手风险')
     clk_st.add_argument('--offline', action='store_true', help='仅读取本机状态，不发起外部 HTTPS 探测')
@@ -2996,7 +3309,7 @@ def execute(a):
         need(os.getenv('RC_SVCNAME') == service(a.id) if OPENRC else os.getenv('INVOCATION_ID'), '内部命令仅供服务管理器调用')
         with lock('network',wait=True):
             return net_up(get(a.id)) if a.cmd=='_up' else net_down(a.id)
-    if a.cmd == 'log' or (a.cmd == 'clock' and getattr(a,'action',None) == 'status'):
+    if a.cmd in ('log', 'debug') or (a.cmd == 'clock' and getattr(a,'action',None) == 'status'):
         return dispatch(a)
     with lock('manager'):
         if a.cmd not in ('update-ui','install') and (BASE/'installed.json').exists():
@@ -3058,7 +3371,8 @@ def menu_choices(section, rows, d):
                 '5':('回滚管理脚本','rollback-ui')}
     return {'1':('备份配置','backup'), '2':('恢复配置','restore'), '3':('系统诊断','doctor'),
             '4':('检查防火墙','firewall check'), '5':('修复防火墙','firewall fix'),
-            '6':('卸载 Tsubasa-X','uninstall'), '7':('时间同步','clock status')}
+            '6':('卸载 Tsubasa-X','uninstall'), '7':('时间同步','clock status'),
+            '8':('连接排查','debug')}
 
 
 def menu_system():
@@ -3175,7 +3489,7 @@ def draw_dashboard(text,first):
 def menu_action(p, cmd, rows, d):
     args = cmd.split()
     export = cmd in ('link','config','qr')
-    if export or cmd in ('info','edit','start','stop','restart','enable','disable','log','del','reset'):
+    if export or cmd in ('info','edit','start','stop','restart','enable','disable','log','del','reset','debug'):
         need(len(rows)==1 and d, '请先创建节点。')
         args.append(rows[0]['id'])
     if (export and d.get('devices')) or (args[0]=='device' and cmd not in ('device add','device list')):
