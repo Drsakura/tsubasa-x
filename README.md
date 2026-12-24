@@ -1,9 +1,8 @@
 # Tsubasa-X（土拨鼠 X）
 
-[![Version](https://img.shields.io/badge/version-0.2.0--beta.3-orange?style=flat-square)](https://github.com/Drsakura/tsubasa-x)
 [![Core](https://img.shields.io/badge/core-Tsubasa%20310.34-0f9d58?style=flat-square)](https://github.com/AFK-in-RL/tsubasa/releases/tag/v310.34)
-[![Windows](https://img.shields.io/badge/Windows-yamabiko%20310.34-blue?style=flat-square)](https://github.com/AFK-in-RL/yamabiko/releases/tag/v310.34)
 [![Android](https://img.shields.io/badge/Android-Marmot%202.9.28-0f9d58?style=flat-square)](https://github.com/jidori0527/marmot-android/releases/tag/v2.9.28)
+[![Windows](https://img.shields.io/badge/Windows-开发中-lightgrey?style=flat-square)](#推荐客户端)
 
 一台 VPS，一个节点，多台设备同时用。安装后所有设置都在 `tbsx` 中文菜单里完成。
 
@@ -23,14 +22,14 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/main/install.sh 
 ## 开始使用
 
 1. **选 1 创建节点**：确认公网地址，其他选项可直接回车。按提示在云安全组放行 UDP 端口。
-2. **选 2 设备管理与分享**：获取第一台设备的链接。手机和电脑同时用时，选择「添加设备」，每台设备用自己的链接。
+2. **选 2 设备管理与分享**：选 2 直接获取分享链接。多台终端同时用时，选择「添加设备」，每台终端使用各自设备的链接。
 
-端口、并发和限速随时可在「节点管理」里修改。分享链接和二维码含密码，请勿公开。
+端口、并发和限速随时可在「节点管理」里修改。分享链接、二维码和完整配置均含密码，请勿公开。
 
-## 客户端下载
+## 推荐客户端
 
-- **Windows**：[官方 yamabiko 310.34](https://github.com/AFK-in-RL/yamabiko/releases/download/v310.34/yamabiko-310.34-windows-amd64.zip) · 解压后打开图形界面，首次启动粘贴链接。要使用菜单指定的并发路数，请在「设备管理与分享」选「导出完整配置」。
-- **Android**：[第三方 Marmot 2.9.28](https://github.com/jidori0527/marmot-android/releases/tag/v2.9.28) · 在节点页导入手机专属链接。
+- **Android**：[Marmot Android 2.9.28](https://github.com/jidori0527/marmot-android/releases/tag/v2.9.28) · 粘贴手机专属链接直接导入。
+- **Windows**：Tsubasa-X Windows 客户端开发中，敬请期待（目前可临时使用 [yamabiko 310.34](https://github.com/AFK-in-RL/yamabiko/releases/download/v310.34/yamabiko-310.34-windows-amd64.zip)，解压后首次启动粘贴链接；如需保留菜单指定的并发路数，请导出完整 TOML）。
 
 ## 时钟与连接排查
 
@@ -42,4 +41,8 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/main/install.sh 
 
 测试版，适用于支持 TUN 的 Debian、Ubuntu 和 Alpine VPS（amd64 / arm64）。仅供获授权的非商业网络使用。
 
-[Tsubasa 协议](https://github.com/AFK-in-RL/tsubasa) · [yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko) · [安装脚本](install.sh) · [实机验收清单](CHECKLIST.md) · [上游许可](https://github.com/AFK-in-RL/tsubasa/blob/v310.34/LICENSE)
+底层协议来自上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（[PolyForm Noncommercial 1.0.0](https://github.com/AFK-in-RL/tsubasa/blob/v310.34/LICENSE)）。[安装脚本](install.sh) · [实机验收清单](CHECKLIST.md)
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=Drsakura/tsubasa-x&type=Date)](https://www.star-history.com/#Drsakura/tsubasa-x&Date)

@@ -207,18 +207,20 @@ class Tests(unittest.TestCase):
 
     def test_quick_export_skip_deny_or_eof(self):
         with patch.object(t,'interactive_tty',return_value=True), patch.object(t,'confirm',real_confirm):
-            for keys in ([''],['0'],['1',''],['3','n'],[EOFError],['1',KeyboardInterrupt]):
+            for keys in ([''],['0'],['3',''],['3','n'],[EOFError],[KeyboardInterrupt]):
                 with patch('builtins.input',side_effect=keys):
                     self.assertFalse(t.quick_export(line()))
         self.assertNotIn(line()['key'],self.printed.getvalue())
 
     def test_quick_export_link_is_one_clean_line(self):
-        with patch.object(t,'interactive_tty',return_value=True),patch('builtins.input',side_effect=['?','1']):
+        with patch.object(t,'interactive_tty',return_value=True),patch.object(t,'confirm',side_effect=AssertionError('link must not confirm')) as c,patch('builtins.input',side_effect=['?','1']):
             self.assertTrue(t.quick_export(line()))
+            c.assert_not_called()
         output=self.printed.getvalue()
         self.assertEqual([s for s in output.splitlines() if line()['key'] in s],[t.link(line())])
-        self.assertIn('右上角保存',output)
-        self.assertIn('共用一个密码的出口',output)
+        self.assertIn('导出设备配置',output)
+        self.assertIn('请勿公开',output)
+        self.assertNotIn('\x1b',output)
 
     def test_quick_export_qr_without_dependency(self):
         with patch.object(t,'interactive_tty',return_value=True),patch.object(t.shutil,'which',return_value=None),patch('builtins.input',side_effect=['2','1']):

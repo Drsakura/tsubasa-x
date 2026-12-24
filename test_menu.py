@@ -57,13 +57,18 @@ class MenuTests(unittest.TestCase):
 
     def test_explicit_confirmation(self):
         with patch('builtins.input',return_value=''):
-            for cmd in ('stop','restart','link','config','qr','bbr enable','bbr restore','firewall fix'):
+            for cmd in ('stop','restart','config','qr','bbr enable','bbr restore','firewall fix'):
                 self.action(cmd)
         self.execute.assert_not_called()
         self.assertNotIn('e'*64,self.out.getvalue())
+        # Selecting link directly must not ask for confirmation (confirm call count == 0).
+        with patch.object(t,'confirm',side_effect=AssertionError('link must not confirm')) as c:
+            self.action('link')
+            c.assert_not_called()
+        self.parse.assert_called_with(['link','01','--device','01'])
 
     def test_single_device_automatic_and_multiple_selection(self):
-        self.select('2','2','y','','0','0')
+        self.select('2','2','','0','0')
         self.parse.assert_called_once_with(['link','01','--device','01'])
         self.d['devices'].append(dict(id='04',name='手机',enabled=False,key='b'*64,ip='10.9.0.3'))
         with patch('builtins.input',side_effect=['4','y','04','01','','99']):

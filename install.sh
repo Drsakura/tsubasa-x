@@ -3115,30 +3115,27 @@ def show_export(d, kind, *, guided=False, device=None):
         print(client(d,device),end='')
         return
     uri = link(d,device)
-    note = f"设备 {x['id']} · 网卡 {x['ip']}/24 · FEC {'开' if d['fec'] else '关'} · 并发 {d.get('paths',1)} 路"
+    dev_label = f"{x['id']}  {x['name']}" if x.get('name') else x['id']
+    note = f"设备 {dev_label} · {x['ip']}/24"
     if 'devices' in d:
-        warning = ('yamabiko 310.34 首次导入会设置网卡地址，默认 1 路、FEC 开。'
-                   '已有配置请核对地址；要保留指定路数和 FEC 请用完整 TOML。')
+        extra = []
+        if d['paths'] > 1:
+            extra.append(f"yamabiko 导入后默认 1 路（如需 {d['paths']} 路请导出完整 TOML）")
         if d['paths']>8:
-            warning += ' Marmot 2.9.28 最多导入 8 路。'
+            extra.append('Marmot 2.9.28 最多导入 8 路')
         if not d['fec']:
-            warning += ' 当前节点关闭了 FEC，官方客户端请使用完整 TOML。'
+            extra.append('当前节点关闭了 FEC，官方客户端请使用完整 TOML')
+        warning = '链接内含密码，请勿公开。其他终端请另加设备。'
+        if extra:
+            warning += ' ' + '；'.join(extra) + '。'
     else:
-        warning = '当前节点仍是 Wire v1，请使用对应旧版客户端和完整 TOML。'
+        warning = '链接内含密码，请勿公开。当前节点仍是 Wire v1，请使用对应旧版客户端和完整 TOML。'
     if guided:
-        print('  '+note+'\n  '+warning)
-        if kind == 'link':
-            print('  只复制下方 tsubasa:// 开头的整行，不要复制提示文字。\n')
+        print('  '+note+'\n  '+warning+'\n')
     else:
         print('含密码，勿公开。'+note+'。'+warning,file=sys.stderr)
     if kind == 'link':
         print(uri)
-        if guided:
-            if 'devices' in d:
-                print('\n  首次打开 yamabiko 310.34 可直接粘贴；Marmot 2.9.28 可导入同一链接。')
-            print('\n  已有配置：yamabiko 运行中 → 设置 → 表单 → 服务器 → 用链接添加')
-            print('  每行一个链接 → 添加 → 右上角保存 → 按提示重启 → 运行页切换。')
-            print('  原节点在「共用一个密码的出口」？请先转为服务器，否则会被忽略。')
     else:
         need(shutil.which('qrencode'), '未安装 qrencode，改选分享链接即可，无需安装其他工具。')
         subprocess.run(['qrencode','-t','ANSIUTF8'],input=uri,text=True,check=True)
@@ -3148,8 +3145,8 @@ def quick_export(d,device=None):
     """Post-commit UI only: a cancelled/failed export never undoes a working node."""
     if not interactive_tty():
         return False
-    heading('导入 yamabiko')
-    print('  1  显示分享链接    '+('yamabiko 310.34 / Marmot 2.9.28' if 'devices' in d else '旧版客户端，请核对网卡地址'))
+    heading('导出设备配置')
+    print('  1  显示分享链接    选中即显示（每台终端请使用各自设备）')
     print('  2  显示二维码      需要 qrencode 和可识别链接的扫码工具')
     print('  3  显示完整 TOML   使用指定的网卡地址、并发路径和 FEC')
     print('  0  返回            稍后可在「设备管理与分享」导出')
@@ -3165,9 +3162,10 @@ def quick_export(d,device=None):
             if pick == '2' and not shutil.which('qrencode'):
                 print('  未安装 qrencode，可输入 1 查看链接。')
                 continue
-            if not confirm('内容包含密码。确认在当前终端显示？'):
+            kind = choices[pick]
+            if kind != 'link' and not confirm('内容包含密码。确认在当前终端显示？'):
                 return False
-            show_export(d,choices[pick],guided=True,device=device)
+            show_export(d,kind,guided=True,device=device)
             return True
     except (KeyboardInterrupt,EOFError):
         return False
@@ -3406,7 +3404,7 @@ MENU_TITLES = {'1':'节点管理', '2':'设备管理与分享', '3':'系统 TCP 
                '4':'检查更新', '5':'更多操作'}
 MENU_CONFIRM = {
     'stop':'停止节点？所有设备将断开。', 'restart':'重启节点？所有设备将短暂断开。',
-    'link':'显示含密码的分享链接？', 'qr':'显示含密码的二维码？',
+    'qr':'显示含密码的二维码？',
     'config':'显示含密码的完整配置？', 'firewall fix':'修复缺失的防火墙规则？',
     'bbr enable':'启用系统自带 BBR + FQ？将修改全机 TCP 和默认队列。',
     'bbr restore':'恢复原来的全机 TCP 和默认队列？',
