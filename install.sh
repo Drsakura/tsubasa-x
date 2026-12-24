@@ -84,6 +84,8 @@ import argparse
 import ast
 import contextlib
 import copy
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import http.client
@@ -97,6 +99,8 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -1400,6 +1404,15 @@ def install(args):
             run('systemctl','daemon-reload')
         raise
     print(paint('  ✓ 安装完成','32')+'   管理命令：tbsx')
+    try:
+        clock_report = assess_clock(offline=bool(args.archive) or bool(getattr(args,'offline',False)))
+        print_clock_report(clock_report, compact=True)
+        if (clock_report['level'] in ('warn', 'critical') and interactive_tty()
+                and not args.accept_rc and not args.archive):
+            if confirm('检测到系统时间偏差风险，是否现在进入时间修复（默认跳过）？', default=False):
+                clock_fix(yes=False)
+    except Exception:
+        print('  时间检查暂不可用，可运行 tbsx clock status 单独检查。')
     if args.bbr:
         try:
             bbr('auto')
@@ -1745,6 +1758,1024 @@ def device_action(a):
 
 TCP = 'net.ipv4.tcp_congestion_control'
 QUEUE = 'net.core.default_qdisc'
+
+
+# Clock diagnostics: read-only evidence collection, assessment, and formatting.
+CLOCK_HTTPS_URLS = (
+    'https://www.cloudflare.com/',
+    'https://www.google.com/generate_204',
+    'https://www.apple.com/library/test/success.html',
+)
+CLOCK_WARN_SEC = 90.0
+CLOCK_MAX_SEC = 120.0
+CLOCK_VERIFIED_CORES = frozenset((OLD_CORE, PREVIOUS_CORE, TARGET_CORE))
+
+
+def _clock_now():
+    return time.time(), time.monotonic()
+
+
+def _clock_tz_name():
+    try:
+        tz = datetime.now().astimezone().tzname() or ''
+        off = datetime.now().astimezone().strftime('%z')
+        if off and len(off) == 5:
+            off = off[:3] + ':' + off[3:]
+        return f'{tz} (UTC{off})'.strip() if tz else f'UTC{off}'
+    except Exception:
+        return '未知'
+
+
+def _probe_cmd(*args, timeout=5):
+    try:
+        p = subprocess.run([str(x) for x in args], capture_output=True, text=True,
+                           errors='replace', timeout=timeout, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError):
+        return -1, '', ''
+
+
+def _service_state(name):
+    if OPENRC:
+        unit = INIT_DIR / name
+        if not unit.exists():
+            return False, False
+        rc, out, _ = _probe_cmd('rc-service', name, 'status', timeout=5)
+        return True, rc == 0 or 'started' in out.lower()
+    if not shutil.which('systemctl'):
+        return False, False
+    rc, out, _ = _probe_cmd('systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', '--value', name, timeout=5)
+    if rc != 0:
+        return False, False
+    lines = [x.strip() for x in out.splitlines()]
+    load = lines[0] if lines else ''
+    active = lines[1] if len(lines) > 1 else ''
+    installed = load not in ('', 'not-found')
+    return installed, active == 'active'
+
+
+def _parse_chrony_tracking(text):
+    info = {}
+    for line in text.splitlines():
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        info[k.strip()] = v.strip()
+    ref = info.get('Reference ID', '')
+    stratum_raw = info.get('Stratum', '')
+    leap = info.get('Leap status', '')
+    sys_time = info.get('System time', '')
+    ref_time = info.get('Ref time (UTC)', '')
+    if not sys_time:
+        return None
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s+seconds\s+(fast|slow)\s+of\s+NTP\s+time', sys_time)
+    if not m:
+        return None
+    mag = float(m.group(1))
+    offset = mag if m.group(2) == 'fast' else -mag
+    try:
+        stratum = int(stratum_raw.split()[0])
+    except (ValueError, IndexError):
+        stratum = 0
+    # Reject unsynced, stratum 0/16, local ref, or stale/invalid leap.
+    local_ref = ref.startswith('7F7F0101') or '(LOCAL' in ref.upper() or ref.startswith('00000000')
+    leap_ok = leap.lower() in ('normal', 'insert second', 'delete second')
+    stale = False
+    if ref_time:
+        try:
+            # Format: Thu Dec 24 15:40:00 2026
+            dt = datetime.strptime(ref_time, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
+            wall, _ = _clock_now()
+            if abs(wall - dt.timestamp()) > 86400 * 7:
+                stale = True
+        except ValueError:
+            pass
+    usable = (not local_ref) and leap_ok and (1 <= stratum <= 15) and (not stale)
+    return {
+        'offset': offset,
+        'usable': usable,
+        'ref': ref,
+        'stratum': stratum,
+        'leap': leap,
+        'stale': stale,
+        'local_ref': local_ref,
+    }
+
+
+def _parse_chrony_sources(text):
+    selected = []
+    total = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(('MS ', '==')):
+            continue
+        if len(s) >= 2 and s[0] in '^=#':
+            total += 1
+            if s[1] == '*':
+                parts = s.split()
+                name = parts[1] if len(parts) > 1 else s[2:]
+                selected.append((s[0], name))
+    external_selected = [name for kind, name in selected if kind != '#' and not name.startswith('127.')]
+    return {'total': total, 'selected': external_selected}
+
+
+def _parse_timedatectl(text):
+    kv = {}
+    for line in text.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            kv[k.strip()] = v.strip()
+    synced = kv.get('NTPSynchronized', '').lower() == 'yes'
+    ntp = kv.get('NTP', '').lower() == 'yes'
+    return {'synced': synced, 'ntp': ntp, 'raw': kv}
+
+
+def _parse_timesync_status(text):
+    m = re.search(r'Offset:\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(us|ms|s|min|h)\b', text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    scale = {'us': 1e-6, 'ms': 1e-3, 's': 1.0, 'min': 60.0, 'h': 3600.0}[unit]
+    # timesyncd Offset is (remote - local) in systemd; negate so positive = local fast.
+    return -(val * scale)
+
+
+def _parse_ntpq_peers(text):
+    for line in text.splitlines():
+        if line.startswith('*'):
+            parts = line.split()
+            if len(parts) >= 9:
+                remote = parts[0][1:]
+                if remote.startswith(('127.', 'LOCAL')):
+                    continue
+                try:
+                    # ntpq offset is in milliseconds, (remote - local); negate so positive = local fast.
+                    off_ms = float(parts[8])
+                    return {'remote': remote, 'offset': -(off_ms / 1000.0)}
+                except ValueError:
+                    continue
+    return None
+
+
+def collect_local_clock():
+    candidates = ('chronyd', 'chrony', 'systemd-timesyncd', 'ntpd', 'ntp', 'openntpd', 'ntpsec')
+    installed = []
+    running_svcs = []
+    seen_family = set()
+    for name in candidates:
+        fam = 'chrony' if name.startswith('chrony') else 'ntpd' if name in ('ntpd', 'ntp', 'ntpsec') else name
+        if fam in seen_family:
+            continue
+        inst, act = _service_state(name)
+        if inst or act:
+            seen_family.add(fam)
+            installed.append(name)
+            if act:
+                running_svcs.append(name)
+
+    local_offset = None
+    local_uncertainty = 0.0
+    local_source = ''
+    local_synced = False
+    notes = []
+
+    # 1. chronyc (preferred)
+    if shutil.which('chronyc'):
+        rc_t, out_t, _ = _probe_cmd('chronyc', '-n', 'tracking', timeout=3)
+        rc_s, out_s, _ = _probe_cmd('chronyc', '-n', 'sources', timeout=3)
+        if rc_t == 0:
+            tr = _parse_chrony_tracking(out_t)
+            src = _parse_chrony_sources(out_s) if rc_s == 0 else {'total': 0, 'selected': []}
+            if tr and tr['usable'] and src['selected']:
+                local_offset = tr['offset']
+                local_uncertainty = 0.5
+                local_source = f"chrony（外部源 {src['selected'][0]}）"
+                local_synced = True
+            elif tr:
+                if not src['selected']:
+                    notes.append('chrony 已运行但尚未选中有效外部时间源')
+                elif tr['local_ref']:
+                    notes.append('chrony 当前仅使用本地参考源')
+                elif tr['stale']:
+                    notes.append('chrony 最近同步时间明显过期')
+                else:
+                    notes.append(f"chrony 跟踪状态不可用（Leap: {tr['leap'] or '未知'}）")
+
+    # 2. systemd-timesyncd / timedatectl
+    if local_offset is None and shutil.which('timedatectl'):
+        rc, out, _ = _probe_cmd('timedatectl', 'show', timeout=3)
+        if rc == 0:
+            td = _parse_timedatectl(out)
+            if td['synced']:
+                local_synced = True
+                rc2, out2, _ = _probe_cmd('timedatectl', 'timesync-status', timeout=3)
+                off = _parse_timesync_status(out2) if rc2 == 0 else None
+                if off is not None:
+                    local_offset = off
+                    local_uncertainty = 1.0
+                    local_source = 'systemd-timesyncd'
+                else:
+                    notes.append('timedatectl 显示已同步，但缺少可验证的具体偏差数值')
+            elif td['ntp']:
+                notes.append('systemd 时间同步已启用但尚未完成同步')
+
+    # 3. ntpq (ntpd / ntpsec)
+    if local_offset is None and shutil.which('ntpq'):
+        rc, out, _ = _probe_cmd('ntpq', '-pn', timeout=3)
+        if rc == 0:
+            peer = _parse_ntpq_peers(out)
+            if peer:
+                local_offset = peer['offset']
+                local_uncertainty = 0.5
+                local_source = f"ntpd（外部源 {peer['remote']}）"
+                local_synced = True
+            elif any(s in ('ntpd', 'ntp', 'ntpsec') for s in running_svcs):
+                notes.append('ntpd 已运行但尚未选中有效外部时间源')
+
+    return {
+        'installed': installed,
+        'running': running_svcs,
+        'synced': local_synced,
+        'offset': local_offset,
+        'uncertainty': local_uncertainty,
+        'source': local_source,
+        'notes': notes,
+    }
+
+
+def _https_head_sample(url, timeout=2.0):
+    u = urlsplit(url)
+    host = u.hostname
+    port = u.port or 443
+    path = u.path or '/'
+    if u.query:
+        path += '?' + u.query
+    ctx = ssl.create_default_context()
+    w0, m0 = _clock_now()
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    try:
+        conn.request('HEAD', path, headers={
+            'Host': host,
+            'User-Agent': 'Tsubasa-X/' + VERSION,
+            'Cache-Control': 'no-cache, no-store, max-age=0',
+            'Pragma': 'no-cache',
+            'Connection': 'close',
+        })
+        resp = conn.getresponse()
+        resp.read(0)
+        w1, m1 = _clock_now()
+        status = resp.status
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+    rtt = m1 - m0
+    if rtt < 0 or rtt > 3.5:
+        return {'url': url, 'ok': False, 'reason': 'rtt'}
+    # Detect wall-clock jump during sampling.
+    if abs((w1 - w0) - rtt) > 1.5:
+        return {'url': url, 'ok': False, 'reason': 'jump'}
+    # Reject redirects, error pages, or obvious cached responses.
+    if status >= 400 or 300 <= status < 400:
+        return {'url': url, 'ok': False, 'reason': f'http-{status}'}
+    age_raw = headers.get('age', '').strip()
+    if age_raw:
+        try:
+            if float(age_raw) > 2.0:
+                return {'url': url, 'ok': False, 'reason': 'cached'}
+        except ValueError:
+            pass
+    date_hdr = headers.get('date', '').strip()
+    if not date_hdr:
+        return {'url': url, 'ok': False, 'reason': 'no-date'}
+    try:
+        dt = parsedate_to_datetime(date_hdr)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        remote_ts = dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return {'url': url, 'ok': False, 'reason': 'bad-date'}
+    mid = (w0 + w1) / 2.0
+    return {
+        'url': url,
+        'ok': True,
+        'offset': mid - remote_ts,
+        'rtt': rtt,
+    }
+
+
+def probe_https_clock(urls=CLOCK_HTTPS_URLS, per_timeout=2.0, total_timeout=3.8):
+    results = [None] * len(urls)
+    done_events = [threading.Event() for _ in urls]
+
+    def worker(idx, url):
+        try:
+            results[idx] = _https_head_sample(url, timeout=per_timeout)
+        except ssl.SSLError:
+            results[idx] = {'url': url, 'ok': False, 'reason': 'tls'}
+        except (OSError, http.client.HTTPException, ValueError):
+            results[idx] = {'url': url, 'ok': False, 'reason': 'net'}
+        finally:
+            done_events[idx].set()
+
+    deadline = time.monotonic() + total_timeout
+    for idx, url in enumerate(urls):
+        t = threading.Thread(target=worker, args=(idx, url), daemon=True)
+        t.start()
+    # Wait up to total_timeout without blocking indefinitely on stuck DNS resolvers.
+    for ev in done_events:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        ev.wait(rem)
+
+    samples = []
+    errors = []
+    for idx, url in enumerate(urls):
+        res = results[idx]
+        if res is None:
+            errors.append((url, 'timeout'))
+        elif res.get('ok'):
+            samples.append(res)
+        else:
+            errors.append((url, res.get('reason', 'err')))
+    return samples, errors
+
+
+def _cluster_https_samples(samples, agree_sec=3.0):
+    if not samples:
+        return None, 0.0, 0, 'unreachable'
+    if len(samples) == 1:
+        s = samples[0]
+        unc = 1.0 + s['rtt'] / 2.0
+        return s['offset'], unc, 1, 'single'
+    # Find largest subset where max - min <= agree_sec.
+    ordered = sorted(samples, key=lambda x: x['offset'])
+    best = []
+    for i in range(len(ordered)):
+        group = [x for x in ordered[i:] if x['offset'] - ordered[i]['offset'] <= agree_sec]
+        if len(group) > len(best):
+            best = group
+    if len(best) < 2:
+        return None, 0.0, len(samples), 'conflict'
+    offs = [x['offset'] for x in best]
+    med = statistics.median(offs)
+    spread = (max(offs) - min(offs)) / 2.0
+    max_half_rtt = max(x['rtt'] for x in best) / 2.0
+    unc = 1.0 + max_half_rtt + spread
+    return med, unc, len(best), 'agreed'
+
+
+def classify_clock_offset(offset, uncertainty, core_version=None):
+    cv = core_version or CORE_VERSION
+    if cv not in CLOCK_VERIFIED_CORES:
+        return 'unknown', f'未知 · 核心 {cv} 的握手时间容差未经本工具核实'
+    if offset is None:
+        return 'unknown', '未知 · 缺少可信的时间偏差证据'
+    mag = abs(offset)
+    lo = max(0.0, mag - uncertainty)
+    hi = mag + uncertainty
+    if lo > CLOCK_MAX_SEC:
+        return 'critical', f'严重 · 当前核心允许两端相差最多 {int(CLOCK_MAX_SEC)} 秒'
+    if mag >= CLOCK_WARN_SEC or hi >= CLOCK_WARN_SEC:
+        return 'warn', f'预警 · 接近或触及 {int(CLOCK_WARN_SEC)}/{int(CLOCK_MAX_SEC)} 秒边界'
+    return 'ok', f'正常 · 在当前核心 {int(CLOCK_MAX_SEC)} 秒容差范围内'
+
+
+def assess_clock(*, offline=False, force_external=False):
+    wall, _ = _clock_now()
+    utc_text = datetime.fromtimestamp(wall, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    tz_text = _clock_tz_name()
+    local = collect_local_clock()
+
+    https_samples, https_errors = [], []
+    https_status = 'skipped'
+    https_offset = None
+    https_unc = 0.0
+    https_count = 0
+
+    need_https = (not offline) and (local['offset'] is None or force_external)
+    if need_https:
+        https_samples, https_errors = probe_https_clock()
+        https_offset, https_unc, https_count, https_status = _cluster_https_samples(https_samples)
+
+    offset = None
+    uncertainty = 0.0
+    confidence = 'unknown'
+    source_desc = ''
+    conflict = False
+    notes = list(local['notes'])
+
+    if local['offset'] is not None:
+        if https_status == 'agreed' and abs(local['offset'] - https_offset) > max(5.0, local['uncertainty'] + https_unc + 3.0):
+            conflict = True
+            confidence = 'conflict'
+            source_desc = f"本地 {local['source']} 与 {https_count} 个 HTTPS 来源冲突"
+            notes.append(f"本地估计 {local['offset']:+.1f}s，外部参考 {https_offset:+.1f}s，请人工复核")
+        else:
+            offset = local['offset']
+            uncertainty = local['uncertainty']
+            confidence = 'high'
+            source_desc = local['source']
+    elif https_status == 'agreed':
+        offset = https_offset
+        uncertainty = https_unc
+        confidence = 'high'
+        source_desc = f'{https_count} 个 HTTPS 来源一致'
+    elif https_status == 'single':
+        confidence = 'low'
+        source_desc = f'仅 1 个 HTTPS 来源可用（约 {https_offset:+.0f} 秒，可信度不足）'
+    elif https_status == 'conflict':
+        conflict = True
+        confidence = 'conflict'
+        source_desc = f'{https_count} 个 HTTPS 来源结果冲突'
+    elif need_https:
+        if any(r == 'tls' for _, r in https_errors):
+            notes.append('HTTPS 探测遇到 TLS 证书校验错误（系统时间偏差过大也可能导致证书时间校验失败）')
+        source_desc = '无法获取外部参考时间'
+    else:
+        source_desc = '离线模式，未进行外部探测' if offline else '缺少本地偏差数值'
+
+    level, risk_text = classify_clock_offset(offset, uncertainty)
+    if conflict:
+        level = 'unknown'
+        risk_text = '未知 · 本地与外部时间参考存在冲突，请复核'
+    elif confidence == 'low':
+        level = 'unknown'
+        risk_text = '未知 · 仅单个外部来源，证据不足'
+
+    if not local['running']:
+        sync_text = '未检测到运行中的同步服务' + (f"（已安装未运行：{', '.join(local['installed'])}）" if local['installed'] else '')
+    else:
+        sync_text = f"运行中：{', '.join(local['running'])}" + (' · 已同步' if local['synced'] else ' · 未确认同步')
+
+    if offset is None:
+        offset_text = f'未知（{source_desc}）'
+    else:
+        direction = '快' if offset > 0 else '慢'
+        mag = abs(offset)
+        if mag < 1.0:
+            offset_text = f'偏差小于 1 秒（{source_desc}）'
+        else:
+            approx = '约 ' if 'HTTPS' in source_desc else ''
+            offset_text = f'本机{direction}{approx}{mag:.0f} 秒（{source_desc}）'
+
+    if level == 'critical':
+        advice = '运行 tbsx clock fix，校时后用原节点重新连接'
+    elif level == 'warn':
+        advice = '建议尽快复核系统时间，必要时运行 tbsx clock fix'
+    elif level == 'ok' and not local['running']:
+        advice = '当前时间偏差正常，但缺少持续时间同步服务，建议按需运行 tbsx clock fix'
+    elif level == 'ok':
+        advice = '无需调整系统时间'
+    else:
+        advice = '无法确认偏差；可检查网络或运行 timedatectl / chronyc tracking 复核'
+
+    return {
+        'utc': utc_text,
+        'tz': tz_text,
+        'sync_text': sync_text,
+        'offset': offset,
+        'uncertainty': uncertainty,
+        'offset_text': offset_text,
+        'confidence': confidence,
+        'level': level,
+        'risk_text': risk_text,
+        'advice': advice,
+        'notes': notes,
+        'local': local,
+        'offline': offline,
+    }
+
+
+def print_clock_report(report, *, compact=False):
+    color = {'ok': '32', 'warn': '33', 'critical': '1;31', 'unknown': '33'}.get(report['level'], '33')
+    if compact:
+        print(f"  系统时间    {report['utc']}  ·  {report['tz']}")
+        print(f"  偏差估计    {report['offset_text']}")
+        print('  握手风险    ' + paint(report['risk_text'], color))
+        if report['level'] != 'ok' or not report['local']['running']:
+            print(f"  建议        {report['advice']}")
+        return
+    print(f"  系统时间    {report['utc']}  （时区：{report['tz']}）")
+    print(f"  时间同步    {report['sync_text']}")
+    print(f"  偏差估计    {report['offset_text']}")
+    print('  握手风险    ' + paint(report['risk_text'], color))
+    for n in report['notes']:
+        print(f'  说明        {n}')
+    print(f"  建议        {report['advice']}")
+    print('  检查范围    未测量客户端时钟，未验证云安全组和实际握手')
+
+
+def clock_status(offline=False, strict=False):
+    with working('检查系统时间与同步状态'):
+        report = assess_clock(offline=offline)
+    print_clock_report(report)
+    if strict and report['level'] in ('warn', 'critical', 'unknown'):
+        raise Error(f"时钟状态未通过严格检查：{report['risk_text']}")
+    return report
+
+
+CHRONY_CONF = Path('/etc/chrony/chrony.conf')
+CHRONY_SNIPPET = Path('/etc/chrony/conf.d/99-tsubasa-x-client.conf')
+
+
+def _os_id():
+    try:
+        return platform.freedesktop_os_release().get('ID', '').lower()
+    except (AttributeError, OSError):
+        return ''
+
+
+def _apt_plan_removes(pkg):
+    rc, out, err = _probe_cmd('apt-get', '-s', 'install', '--no-install-recommends', pkg, timeout=20)
+    if rc != 0:
+        raise Error(f'apt-get 安装计划检查失败：{(err or out).strip()[:200]}')
+    removed = []
+    for line in out.splitlines():
+        if line.startswith('Remv '):
+            parts = line.split()
+            if len(parts) > 1:
+                removed.append(parts[1])
+    return removed
+
+
+def _chrony_unit_name():
+    for unit in ('chrony', 'chronyd'):
+        inst, act = _service_state(unit)
+        if inst or act:
+            return unit
+    return 'chrony'
+
+
+def _wait_chrony_source(attempts=10, interval=1.0):
+    for idx in range(attempts):
+        rc_t, out_t, _ = _probe_cmd('chronyc', '-n', 'tracking', timeout=3)
+        rc_s, out_s, _ = _probe_cmd('chronyc', '-n', 'sources', timeout=3)
+        if rc_t == 0 and rc_s == 0:
+            tr = _parse_chrony_tracking(out_t)
+            src = _parse_chrony_sources(out_s)
+            if tr and tr['usable'] and src['selected']:
+                return tr, src
+        if idx + 1 < attempts:
+            time.sleep(interval)
+    return None, None
+
+
+def _write_chrony_client_snippet():
+    if not CHRONY_CONF.is_file():
+        return None
+    conf_text = CHRONY_CONF.read_text(encoding='utf8', errors='replace')
+    if 'confdir /etc/chrony/conf.d' not in conf_text:
+        return None
+    if CHRONY_SNIPPET.exists() or CHRONY_SNIPPET.is_symlink():
+        return None
+    CHRONY_SNIPPET.parent.mkdir(parents=True, exist_ok=True)
+    atomic(CHRONY_SNIPPET, MARK + '\nport 0\n', 0o644)
+    return str(CHRONY_SNIPPET)
+
+
+def clock_fix(*, yes=False, offline=False):
+    report = clock_status(offline=offline)
+    local = report['local']
+    if report['level'] == 'ok' and local['running'] and local['synced']:
+        print('  系统时间已同步且偏差正常，无需修改。')
+        return False
+
+    running_svcs = set(local['running'])
+    installed_svcs = set(local['installed'])
+    has_chrony = any(s.startswith('chrony') for s in installed_svcs) or bool(shutil.which('chronyc'))
+    has_timesyncd = 'systemd-timesyncd' in installed_svcs
+    other_ntp = [s for s in installed_svcs if s in ('ntpd', 'ntp', 'openntpd', 'ntpsec')]
+
+    # Never install a second NTP daemon or touch another NTP server's config.
+    if other_ntp:
+        print(f"  检测到已有时间服务：{', '.join(other_ntp)}。为避免冲突，不自动安装或替换配置。")
+        print('  请检查现有 NTP 服务状态与上游可达性（UDP 123），校时后用原节点重新连接。')
+        return False
+
+    os_id = _os_id()
+    can_apt = (not OPENRC) and os_id in ('debian', 'ubuntu') and bool(shutil.which('apt-get')) and bool(shutil.which('systemctl'))
+
+    plan = []
+    mode = ''
+    if has_chrony and not has_timesyncd:
+        mode = 'reuse-chrony'
+        unit = _chrony_unit_name()
+        if not any(s.startswith('chrony') for s in running_svcs):
+            plan.append(f'启动并设为开机自启：{unit}')
+        plan.append('等待 chrony 选中有效外部时间源，必要时执行 chronyc makestep 并验证同步')
+    elif has_timesyncd and 'systemd-timesyncd' in running_svcs and not has_chrony:
+        mode = 'reuse-timesyncd'
+        plan.append('复用现有 systemd-timesyncd，执行 timedatectl set-ntp true 并等待同步')
+    elif not installed_svcs and can_apt:
+        mode = 'install-chrony'
+        removed = _apt_plan_removes('chrony')
+        if removed:
+            raise Error(f"安装 chrony 将卸载现有软件包（{', '.join(removed)}），已停止自动安装。")
+        plan.append('通过 apt-get 安装 chrony（仅客户端，写入专属 port 0 配置片段，不开放 NTP 服务端口）')
+        plan.append('启用 chrony 开机自启，等待外部时间源，必要时执行 chronyc makestep 并验证')
+    else:
+        print('  当前平台或现有时间服务组合不支持自动修复。')
+        if OPENRC:
+            print('  Alpine 手动建议：apk add chrony && rc-update add chronyd default && rc-service chronyd start')
+        elif has_timesyncd and not ('systemd-timesyncd' in running_svcs):
+            print('  手动建议：systemctl enable --now systemd-timesyncd && timedatectl set-ntp true')
+        else:
+            print('  手动建议：安装并启用系统自带 chrony / systemd-timesyncd，确保 UDP 123 出站可达。')
+        return False
+
+    print('\n  拟执行操作：')
+    for step in plan:
+        print(f'    - {step}')
+    print('  风险提示：系统级时间跳变可能影响定时任务、数据库、日志与活跃会话。')
+    print('  本操作不会重启 Tsubasa 节点，也不会修改节点配置或设备密钥。')
+
+    if not yes:
+        if not interactive_tty():
+            print('  非交互环境缺少 --yes 确认参数，未执行任何修改。')
+            return False
+        if not confirm('确认执行上述校时操作？', default=False):
+            print('  已取消，未执行任何修改。')
+            return False
+
+    changes = {'mode': mode, 'installed_pkg': [], 'snippets': [], 'services': []}
+    if mode == 'install-chrony':
+        with working('安装并配置 chrony'):
+            run('apt-get', 'update', timeout=120)
+            run('apt-get', 'install', '--no-install-recommends', '-y', 'chrony', timeout=180)
+            changes['installed_pkg'].append('chrony')
+            snippet = _write_chrony_client_snippet()
+            if snippet:
+                changes['snippets'].append(snippet)
+            unit = _chrony_unit_name()
+            run('systemctl', 'enable', '--now', unit, timeout=30)
+            if snippet:
+                run('systemctl', 'restart', unit, timeout=30)
+            changes['services'].append(unit)
+    elif mode == 'reuse-chrony':
+        unit = _chrony_unit_name()
+        if not any(s.startswith('chrony') for s in running_svcs):
+            if OPENRC:
+                run('rc-service', unit, 'start', timeout=30)
+            else:
+                run('systemctl', 'enable', '--now', unit, timeout=30)
+            changes['services'].append(unit)
+    elif mode == 'reuse-timesyncd':
+        run('timedatectl', 'set-ntp', 'true', timeout=20)
+        for _ in range(8):
+            rc, out, _ = _probe_cmd('timedatectl', 'show', timeout=3)
+            if rc == 0 and _parse_timedatectl(out)['synced']:
+                break
+            time.sleep(1.0)
+        after = assess_clock(offline=True)
+        print_clock_report(after)
+        if not after['local']['synced']:
+            raise Error('systemd-timesyncd 尚未完成同步，请检查 UDP 123 出站可达性与虚拟化权限。')
+        print('  ✓ 时间同步已启用。请用原节点重新连接测试握手与双向流量。')
+        return True
+
+    if BASE.is_dir():
+        with contextlib.suppress(OSError):
+            write_json(BASE / 'clock-fix.json', changes)
+
+    with working('等待 chrony 获取外部时间源'):
+        tr, src = _wait_chrony_source()
+    if not tr or not src:
+        raise Error('chrony 未选中有效外部时间源，未执行跳时。请检查 UDP 123 出站可达性或虚拟化时钟权限。')
+
+    if abs(tr['offset']) > 2.0:
+        rc, out, err = _probe_cmd('chronyc', 'makestep', timeout=10)
+        if rc != 0:
+            raise Error(f'chronyc makestep 执行失败（可能缺少虚拟化校时权限）：{(err or out).strip()[:200]}')
+
+    with working('验证时钟同步结果'):
+        rc_w, out_w, err_w = _probe_cmd('chronyc', 'waitsync', '12', '2', '0', '5', timeout=70)
+    if rc_w != 0:
+        raise Error(f'chrony 同步验证未通过：{(err_w or out_w).strip()[:200]}。请检查网络与 chronyc sources。')
+
+    after = assess_clock(offline=True)
+    print_clock_report(after)
+    if after['level'] != 'ok':
+        raise Error('校时后状态仍未达到正常，请检查 chronyc tracking 与 chronyc sources。')
+    print('  ✓ 校时完成，Tsubasa 节点与设备密钥未改动。')
+    print('  请使用原节点重新连接，通过设备会话与双向流量确认恢复。')
+    if changes['snippets'] or changes['installed_pkg']:
+        print('  说明：已发生的系统时间跳变不可撤销；卸载 Tsubasa-X 不会卸载系统时间服务。')
+        if changes['snippets']:
+            print(f"  如需还原客户端配置片段，可删除 {changes['snippets'][0]} 后重启 chrony。")
+    return True
+
+
+def clock_menu_interactive():
+    rep = clock_status(offline=False)
+    if rep['level'] == 'ok' and rep['local']['running'] and rep['local']['synced']:
+        return False
+    if interactive_tty() and confirm('是否进入时间同步修复向导（默认否）？', default=False):
+        return clock_fix(yes=False)
+    return False
+
+
+# Temporary read-only connection troubleshooting (tbsx debug).
+_LOG_ALLOW_WORDS = (
+    'tsubasa-tun', 'started', 'listening', 'server', 'multi=', 'peers',
+    'reload', 'session', 'handshake', 'wire protocol', 'timestamp', 'clock',
+    'error', 'failed', 'timeout', 'refused', 'warning',
+)
+
+
+def sanitize_debug_text(text, secrets_list=()):
+    s = str(text or '')
+    for secret in secrets_list:
+        if secret and len(secret) >= 2:
+            s = s.replace(secret, '<redacted>')
+    s = re.sub(r'tsubasa://\S+', 'tsubasa://<redacted>', s)
+    s = re.sub(r'(?i)(password|token|secret|key)\s*[:=]\s*\S+', r'\1=<redacted>', s)
+    s = re.sub(r'\b[0-9a-fA-F]{32,}\b', '<hex>', s)
+    s = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b', '<ip>', s)
+    s = re.sub(r'\[?[0-9a-fA-F:]{3,}\]?(?::\d{1,5})?(?=\s|$|,)', lambda m: '<ip6>' if ':' in m.group(0) and len(m.group(0)) > 5 else m.group(0), s)
+    s = re.sub(r'\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b', '<domain>', s)
+    return s
+
+
+def _read_iface_stats(iface):
+    base = Path('/sys/class/net') / iface / 'statistics'
+    if not base.is_dir():
+        return None
+    out = {}
+    for name in ('rx_packets', 'tx_packets', 'rx_bytes', 'tx_bytes', 'rx_dropped', 'tx_dropped'):
+        try:
+            out[name] = int((base / name).read_text().strip())
+        except (OSError, ValueError):
+            return None
+    return out
+
+
+def _read_fw_input_counter(instance_id):
+    rc, out, _ = _probe_cmd('iptables', '-w', '5', '-t', 'filter', '-L', 'INPUT', '-v', '-n', '-x', timeout=5)
+    if rc != 0:
+        return None
+    tag = f'tsubasa-x:{instance_id}'
+    pkts, byt = 0, 0
+    found = False
+    for line in out.splitlines():
+        if tag in line:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                pkts += int(parts[0])
+                byt += int(parts[1])
+                found = True
+    return {'packets': pkts, 'bytes': byt} if found else None
+
+
+def _read_recent_sanitized_logs(instance_id, d, lines=12):
+    secrets_list = [d.get('name', ''), d.get('host', '')]
+    if 'key' in d:
+        secrets_list.append(d['key'])
+    for dev in d.get('devices', ()):
+        secrets_list.extend((dev.get('name', ''), dev.get('key', ''), dev.get('ip', '')))
+    if OPENRC:
+        log_file = LOG_DIR / (instance_id + '.log')
+        if not log_file.is_file():
+            return []
+        try:
+            raw_lines = log_file.read_text(encoding='utf8', errors='replace').splitlines()[-lines:]
+        except OSError:
+            return []
+    else:
+        rc, out, _ = _probe_cmd('journalctl', '--no-pager', '-u', service(instance_id), '-n', str(lines), '-o', 'cat', timeout=5)
+        if rc != 0:
+            return []
+        raw_lines = out.splitlines()
+    safe = []
+    for line in raw_lines:
+        low = line.lower()
+        if any(w in low for w in _LOG_ALLOW_WORDS):
+            safe.append(sanitize_debug_text(line, secrets_list))
+    return safe[-8:]
+
+
+def _capture_udp_summary(dev, port_range, seconds):
+    if not shutil.which('tcpdump'):
+        return {'available': False, 'reason': '未安装 tcpdump（不会自动安装）'}
+    lo, hi = port_range.start, port_range.stop - 1
+    expr = f'udp port {lo}' if lo == hi else f'udp portrange {lo}-{hi}'
+    cmd = ['tcpdump', '-n', '-q', '-l', '-i', dev, expr]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors='replace', stdin=subprocess.DEVNULL)
+    inbound, outbound = 0, 0
+    port_pat = re.compile(r'\.(\d+)\s*>\s*\S+\.(\d+):')
+    stop_ev = threading.Event()
+
+    def reader():
+        nonlocal inbound, outbound
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                m = port_pat.search(line)
+                if not m:
+                    continue
+                sp, dp = int(m.group(1)), int(m.group(2))
+                if lo <= dp <= hi:
+                    inbound += 1
+                if lo <= sp <= hi:
+                    outbound += 1
+                if stop_ev.is_set():
+                    break
+        except Exception:
+            pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    interrupted = False
+    try:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        stop_ev.set()
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        t.join(timeout=1.5)
+    return {'available': True, 'inbound': inbound, 'outbound': outbound, 'interrupted': interrupted}
+
+
+def _snapshot_debug(d):
+    i = d['id']
+    pid = ''
+    with contextlib.suppress(FAILURES):
+        pid = main_pid(i)
+    users = live_users(d) if 'devices' in d else None
+    sessions = sum(r['sessions'] for r in users.values()) if users is not None else None
+    up = sum(r['bytes_from_client'] for r in users.values()) if users is not None else None
+    down = sum(r['bytes_to_client'] for r in users.values()) if users is not None else None
+    iface = _read_iface_stats(interface(i))
+    fw = _read_fw_input_counter(i)
+    return {
+        'pid': pid,
+        'users': users,
+        'sessions': sessions,
+        'up': up,
+        'down': down,
+        'iface': iface,
+        'fw': fw,
+    }
+
+
+def _classify_debug_observation(before, after, capture):
+    restarted = bool(before['pid'] and after['pid'] and before['pid'] != after['pid'])
+    if restarted:
+        return '无法直接比较（观察期间服务进程发生重启）'
+    # Check session & byte counters if control plane available.
+    if before['up'] is not None and after['up'] is not None:
+        d_up = after['up'] - before['up']
+        d_down = after['down'] - before['down']
+        if d_up < 0 or d_down < 0:
+            return '无法直接比较（统计计数器发生重置）'
+        if after['sessions'] and d_up > 0 and d_down > 0:
+            return '双向业务流量增长'
+        if after['sessions']:
+            return '已有会话，等待业务流量'
+    # If capture ran, use observed UDP direction.
+    if capture and capture.get('available'):
+        in_p, out_p = capture['inbound'], capture['outbound']
+        if in_p == 0:
+            return '观察期未见入站'
+        if out_p == 0:
+            return '有入站未见出站'
+        return '双向 UDP 但未观察到会话'
+    # Without capture, only use firewall INPUT counter to detect zero inbound.
+    if before['fw'] and after['fw']:
+        d_fw = after['fw']['packets'] - before['fw']['packets']
+        if d_fw < 0:
+            return '无法直接比较（防火墙计数发生重置）'
+        if d_fw == 0:
+            return '观察期未见入站（按本机防火墙入站计数）'
+        return '观察期有防火墙入站命中，但未见会话（未开启 --capture，无法确认出站方向）'
+    return '未知（缺少控制接口或抓包依据，无法判断 UDP 方向）'
+
+
+def debug_node(d, *, seconds=30, capture=False, offline=False, interactive=False):
+    need(5 <= seconds <= 300, '观察时长须在 5 至 300 秒之间')
+    i = d['id']
+    if interactive:
+        print('  现在开始观察，请用客户端连接一次并访问网页（按 Ctrl+C 可提前结束）。\n')
+
+    # 1. Start summary
+    try:
+        core_ver = output(CORE, '-version')
+    except FAILURES:
+        core_ver = f'tsubasa-tun {CORE_VERSION}（版本读取失败）'
+    print(f'  核心版本    {core_ver}')
+    clock_rep = assess_clock(offline=offline)
+    print_clock_report(clock_rep, compact=True)
+
+    try:
+        st = state_of(i)
+    except FAILURES as e:
+        st = f'未知（{sanitize_debug_text(e)}）'
+    sync_ok = True
+    try:
+        in_sync(d)
+    except FAILURES:
+        sync_ok = False
+    print(f"  运行状态    实例 {i} · {st} · 配置一致性：{'正常' if sync_ok else '有外部修改'}")
+
+    port_range = ports(d['ports'])
+    try:
+        sockets = occupied()
+        pid = main_pid(i)
+        matched = sum(1 for p in port_range if pid and any(f'pid={pid},' in row for row in sockets.get(p, ())))
+        print(f"  端口监听    UDP {d['ports']} · 归属当前进程 {matched}/{len(port_range)} 个端口（PID: {pid or '无'}）")
+    except FAILURES:
+        print(f"  端口监听    UDP {d['ports']} · 未知")
+
+    if 'devices' not in d:
+        print('  控制接口    旧核心/单设备模式不支持设备统计，已降级为只读基础观察。')
+
+    before = _snapshot_debug(d)
+    cap_result = None
+    interrupted = False
+    if capture:
+        try:
+            dev = wan()
+            cap_result = _capture_udp_summary(dev, port_range, seconds)
+            interrupted = bool(cap_result.get('interrupted'))
+        except FAILURES as e:
+            cap_result = {'available': False, 'reason': sanitize_debug_text(e)}
+    else:
+        try:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        except KeyboardInterrupt:
+            interrupted = True
+
+    after = _snapshot_debug(d)
+    verdict = _classify_debug_observation(before, after, cap_result)
+    restarted = bool(before['pid'] and after['pid'] and before['pid'] != after['pid'])
+
+    print('\n  ── 观察结果' + ('（已由 Ctrl+C 提前结束）' if interrupted else f'（{seconds} 秒）') + ' ──')
+    if before['up'] is not None and after['up'] is not None and not restarted:
+        d_up, d_down = after['up'] - before['up'], after['down'] - before['down']
+        if d_up >= 0 and d_down >= 0:
+            print(f"  本实例会话  观察前 {before['sessions']} → 观察后 {after['sessions']}（当前活跃会话）")
+            print(f"  本实例流量  观察期增量 ↑ {display_bytes(d_up)}  ↓ {display_bytes(d_down)}（本次运行累计 ↑ {display_bytes(after['up'])} ↓ {display_bytes(after['down'])}）")
+        else:
+            print('  本实例流量  无法直接比较（统计计数器重置）')
+    elif restarted:
+        print('  本实例流量  无法直接比较（观察期间服务进程重启）')
+    else:
+        print('  本实例流量  未知（控制接口不可用）')
+
+    if before['iface'] and after['iface'] and not restarted:
+        rx_d = after['iface']['rx_dropped'] - before['iface']['rx_dropped']
+        tx_d = after['iface']['tx_dropped'] - before['iface']['tx_dropped']
+        print(f"  网卡丢包    {interface(i)} 观察期增量 rx_drop={rx_d} tx_drop={tx_d}（接口累计 rx={after['iface']['rx_dropped']} tx={after['iface']['tx_dropped']}）")
+    else:
+        print(f'  网卡丢包    {interface(i)} 未知')
+
+    if before['fw'] and after['fw']:
+        d_pkts = after['fw']['packets'] - before['fw']['packets']
+        if d_pkts >= 0:
+            print(f"  防火墙入站  本实例规则观察期增量 {d_pkts} 包（规则累计 {after['fw']['packets']} 包）")
+        else:
+            print('  防火墙入站  无法直接比较（规则计数重置）')
+    else:
+        print('  防火墙入站  未知')
+
+    if cap_result is not None:
+        if cap_result.get('available'):
+            print(f"  UDP 抓包    观察期汇总：入站 {cap_result['inbound']} 包 · 出站 {cap_result['outbound']} 包（仅计数，不含载荷与地址）")
+        else:
+            print(f"  UDP 抓包    未启用（{cap_result.get('reason', '不可用')}）")
+
+    print(f'  综合判定    {verdict}')
+    if clock_rep['level'] in ('warn', 'critical'):
+        print('  重点提示    检测到系统时间偏差风险，可能直接导致握手超时，请先运行 tbsx clock fix。')
+    print('  判定边界    防火墙命中不等于进程已读包；UDP 双向不等于握手成功；单次超时不能直接认定密钥错误或运营商封锁。')
+
+    logs = _read_recent_sanitized_logs(i, d)
+    if logs:
+        print('\n  最近脱敏日志（白名单过滤）：')
+        for row in logs:
+            print('    ' + row)
+    return {'verdict': verdict, 'clock': clock_rep['level'], 'interrupted': interrupted}
 
 
 def bbr_version():
@@ -2151,6 +3182,14 @@ def dispatch(a):
         return update_ui()
     if cmd == 'install':
         return install(a)
+    if cmd == 'clock':
+        if a.action == 'status':
+            if getattr(a, 'interactive', False):
+                return clock_menu_interactive()
+            return clock_status(offline=getattr(a,'offline',False), strict=getattr(a,'strict',False))
+        if a.action == 'fix':
+            return clock_fix(yes=getattr(a,'yes',False), offline=getattr(a,'offline',False))
+        raise Error('未知的 clock 子命令')
     need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
     if cmd=='device':
         return device_action(a)
@@ -2197,14 +3236,23 @@ def dispatch(a):
     if cmd == 'uninstall':
         return uninstall()
     if cmd == 'doctor':
-        preflight()
+        try:
+            preflight()
+        except FAILURES:
+            print('  基础预检未通过；下方为当前系统时间诊断（也可单独运行 tbsx clock status）：')
+            with contextlib.suppress(Exception):
+                clock_status(offline=getattr(a,'offline',False))
+            raise
         print(output(CORE,'-version'), '· 默认出口',wan())
         bbr('status')
+        clock_report = clock_status(offline=getattr(a,'offline',False))
         firewall('check')
         for d in records().values():
             in_sync(d)
             if running(d['id']):
                 healthy(d)
+        if getattr(a,'strict_clock',False) and clock_report['level'] in ('warn','critical','unknown'):
+            raise Error(f"时钟状态未通过严格检查：{clock_report['risk_text']}")
         print('本地检查结束，未验证云安全组和客户端连通性。')
         return
     if a.id is None:
@@ -2216,6 +3264,14 @@ def dispatch(a):
     i = d['id']
     if cmd == 'edit':
         edit(d)
+    elif cmd == 'debug':
+        return debug_node(
+            d,
+            seconds=getattr(a, 'seconds', 30),
+            capture=getattr(a, 'capture', False),
+            offline=getattr(a, 'offline', False),
+            interactive=getattr(a, 'interactive', False),
+        )
     elif cmd == 'del':
         need(confirm(f"删除 {i} {d['name']} 并撤销该线路规则？"), '已取消')
         backup()
@@ -2306,7 +3362,22 @@ def parser():
     sub.add_parser('bbr').add_argument('action',choices=['status','auto','enable','restore'],nargs='?',default='status')
     sub.add_parser('restore').add_argument('file')
     sub.add_parser('migrate').add_argument('--rollback',action='store_true',help='还原未经修改的已迁移节点')
-    for cmd in ('doctor','backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
+    doc = sub.add_parser('doctor', help='检查依赖、核心、时钟与防火墙；联网复核会访问 Cloudflare/Google/Apple 的 HTTPS HEAD，可加 --offline 关闭')
+    doc.add_argument('--offline', action='store_true', help='仅检查本机时钟与同步服务，不发起外部 HTTPS 探测')
+    doc.add_argument('--strict-clock', action='store_true', help='时钟预警、严重或未知时返回非零退出码')
+    dbg = sub.add_parser('debug', help='只读临时连接排查（默认不抓包、不写原始日志、输出脱敏）')
+    dbg.add_argument('id', type=ident, nargs='?', help='节点 ID（单节点可省略）')
+    dbg.add_argument('--seconds', type=int, default=30, help='观察时长（5–300 秒，默认 30）')
+    dbg.add_argument('--capture', action='store_true', help='显式启用 tcpdump 限时统计 UDP 入站/出站包数（仅汇总，不输出载荷或地址）')
+    dbg.add_argument('--offline', action='store_true', help='时钟摘要仅检查本机，不发起外部 HTTPS 探测')
+    clk = sub.add_parser('clock', help='系统时间诊断与修复；联网复核访问 cloudflare.com、google.com、apple.com，可加 --offline 关闭').add_subparsers(dest='action', required=True)
+    clk_st = clk.add_parser('status', help='只读检查系统时间与握手风险')
+    clk_st.add_argument('--offline', action='store_true', help='仅读取本机状态，不发起外部 HTTPS 探测')
+    clk_st.add_argument('--strict', action='store_true', help='时钟非正常时返回非零退出码')
+    clk_fx = clk.add_parser('fix', help='显式确认后修复系统时间同步（不重启 Tsubasa 节点）')
+    clk_fx.add_argument('--yes', action='store_true', help='非交互环境下明确确认允许安装/启动同步服务并可能跳时')
+    clk_fx.add_argument('--offline', action='store_true', help='初始诊断不发起外部 HTTPS 探测')
+    for cmd in ('backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
         sub.add_parser(cmd)
     return p
 
@@ -2317,7 +3388,7 @@ def execute(a):
         need(os.getenv('RC_SVCNAME') == service(a.id) if OPENRC else os.getenv('INVOCATION_ID'), '内部命令仅供服务管理器调用')
         with lock('network',wait=True):
             return net_up(get(a.id)) if a.cmd=='_up' else net_down(a.id)
-    if a.cmd == 'log':
+    if a.cmd in ('log', 'debug') or (a.cmd == 'clock' and getattr(a,'action',None) == 'status'):
         return dispatch(a)
     with lock('manager'):
         if a.cmd not in ('update-ui','install') and (BASE/'installed.json').exists():
@@ -2379,7 +3450,8 @@ def menu_choices(section, rows, d):
                 '5':('回滚管理脚本','rollback-ui')}
     return {'1':('备份配置','backup'), '2':('恢复配置','restore'), '3':('系统诊断','doctor'),
             '4':('检查防火墙','firewall check'), '5':('修复防火墙','firewall fix'),
-            '6':('卸载 Tsubasa-X','uninstall')}
+            '6':('卸载 Tsubasa-X','uninstall'), '7':('时间同步','clock status'),
+            '8':('连接排查','debug')}
 
 
 def menu_system():
@@ -2496,7 +3568,7 @@ def draw_dashboard(text,first):
 def menu_action(p, cmd, rows, d):
     args = cmd.split()
     export = cmd in ('link','config','qr')
-    if export or cmd in ('info','edit','start','stop','restart','enable','disable','log','del','reset'):
+    if export or cmd in ('info','edit','start','stop','restart','enable','disable','log','del','reset','debug'):
         need(len(rows)==1 and d, '请先创建节点。')
         args.append(rows[0]['id'])
     if (export and d.get('devices')) or (args[0]=='device' and cmd not in ('device add','device list')):
@@ -2585,6 +3657,11 @@ def main():
         select_core(read_json(BASE/'installed.json')['core'])
     p = parser()
     a = p.parse_args()
+    if a.cmd == 'clock' and getattr(a,'action',None) == 'status':
+        os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+        os.environ['LC_ALL'] = 'C.UTF-8'
+        execute(a)
+        return
     need(sys.platform == 'linux' and os.geteuid()==0, '请在 Linux VPS 使用 sudo 或 root 运行')
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['LC_ALL'] = 'C.UTF-8'

@@ -105,7 +105,7 @@ def build():
     version = re.search(r"^VERSION = '([0-9a-z.-]+)'$",source,re.M)[1]
     archive = ROOT/f'tsubasa-x-{version}.zip'
     with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as bundle:
-        for name in ('install.sh','tbsx.py','build.py','test_tbsx.py','test_devices.py','test_updates.py','test_menu.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
+        for name in ('install.sh','tbsx.py','build.py','test_tbsx.py','test_devices.py','test_updates.py','test_menu.py','test_clock.py','test_debug.py','README.md','CHECKLIST.md','docs/import.png','.gitattributes','.gitignore'):
             bundle.write(ROOT/name, 'tsubasa-x/'+name)
         bundle.writestr('tsubasa-x/SHA256SUMS', ''.join(
             hashlib.sha256((ROOT/name).read_bytes()).hexdigest()+'  '+name+'\n'

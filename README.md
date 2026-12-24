@@ -32,6 +32,12 @@ curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/main/install.sh 
 - **Windows**：[官方 yamabiko 310.34](https://github.com/AFK-in-RL/yamabiko/releases/download/v310.34/yamabiko-310.34-windows-amd64.zip) · 解压后打开图形界面，首次启动粘贴链接。要使用菜单指定的并发路数，请在「设备管理与分享」选「导出完整配置」。
 - **Android**：[第三方 Marmot 2.9.28](https://github.com/jidori0527/marmot-android/releases/tag/v2.9.28) · 在节点页导入手机专属链接。
 
+## 时钟与连接排查
+
+当前核心要求两端时间差不超过 120 秒。若出现“服务正常但握手超时”，可在 `tbsx` 菜单的 **更多操作 → 7 时间同步 / 8 连接排查** 中检查，或直接运行 `tbsx doctor`、`tbsx clock status`、`tbsx clock fix`、`tbsx debug`。
+
+本地无可用时间偏差数值时，时钟诊断会向 `www.cloudflare.com`、`www.google.com`、`www.apple.com` 发起只读 HTTPS HEAD 估算误差（不发送任何节点或密钥信息）；追加 `--offline` 可关闭外部探测。校时操作不会重启节点或修改设备密钥。
+
 ---
 
 测试版，适用于支持 TUN 的 Debian、Ubuntu 和 Alpine VPS（amd64 / arm64）。仅供获授权的非商业网络使用。
