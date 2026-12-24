@@ -290,3 +290,231 @@ Leap status     : Normal
         self.assertAlmostEqual(peer['offset'], -415.0, places=1)
         self.assertAlmostEqual(t._parse_timesync_status('Offset: +415.0s\n'), -415.0, places=1)
         self.assertAlmostEqual(t._parse_timesync_status('Offset: -50ms\n'), 0.05, places=3)
+
+    def test_clock_fix_declined_or_noninteractive_never_writes(self):
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        with patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'run', side_effect=AssertionError('should not run')) as run_mock, \
+             patch.object(t, 'interactive_tty', return_value=False):
+            self.assertFalse(t.clock_fix(yes=False))
+            run_mock.assert_not_called()
+        self.assertIn('非交互环境缺少 --yes', self.out.getvalue())
+
+        with patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'run', side_effect=AssertionError('should not run')), \
+             patch.object(t, 'interactive_tty', return_value=True), \
+             patch.object(t, 'confirm', return_value=False):
+            self.assertFalse(t.clock_fix(yes=False))
+        self.assertIn('已取消', self.out.getvalue())
+
+    def test_clock_fix_noop_when_synced_and_refuses_other_ntp(self):
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['chronyd'], 'running': ['chronyd'], 'synced': True,
+            'offset': -0.02, 'uncertainty': 0.5, 'source': 'chrony', 'notes': [],
+        }), patch.object(t, 'run', side_effect=AssertionError('no-op')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('无需修改', self.out.getvalue())
+
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['ntpd'], 'running': ['ntpd'], 'synced': False,
+            'offset': None, 'uncertainty': 0.0, 'source': '', 'notes': [],
+        }), patch.object(t, 'probe_https_clock', return_value=([_sample(-415.0), _sample(-415.0)], [])), \
+             patch.object(t, 'run', side_effect=AssertionError('must not install second ntp')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('检测到已有时间服务：ntpd', self.out.getvalue())
+
+    def test_clock_fix_debian_install_chrony_and_keep_node_untouched(self):
+        d = t.as_multi(line())
+        t.persist(d)
+        node_before = (self.folder/'01.json').read_bytes()
+        conf = self.folder/'chrony.conf'
+        conf.write_text('confdir /etc/chrony/conf.d\n', encoding='utf8')
+        snippet = self.folder/'conf.d'/'99-tsubasa-x-client.conf'
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        cmds = []
+        def fake_run(*args, **kw):
+            cmds.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+        def fake_probe(*args, **kw):
+            cmds.append(args)
+            if args[:2] == ('chronyc', 'makestep'):
+                return (0, '200 OK\n', '')
+            if args[:2] == ('chronyc', 'waitsync'):
+                return (0, 'try: 1, synced: 1\n', '')
+            return (-1, '', '')
+        after_ok = {
+            'utc': '2026-12-24 15:49:47 UTC', 'tz': 'UTC', 'sync_text': '运行中：chrony · 已同步',
+            'offset': -0.01, 'uncertainty': 0.5, 'offset_text': '偏差小于 1 秒（chrony）',
+            'confidence': 'high', 'level': 'ok', 'risk_text': '正常', 'advice': '无需调整',
+            'notes': [], 'local': {'installed': ['chrony'], 'running': ['chrony'], 'synced': True},
+            'offline': True,
+        }
+        orig_assess = t.assess_clock
+        calls = {'n': 0}
+        def fake_assess(**kw):
+            calls['n'] += 1
+            return orig_assess(**kw) if calls['n'] == 1 else after_ok
+        with patch.multiple(t, CHRONY_CONF=conf, CHRONY_SNIPPET=snippet), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, 'run', side_effect=fake_run), \
+             patch.object(t, '_probe_cmd', side_effect=fake_probe), \
+             patch.object(t, '_wait_chrony_source', return_value=({'offset': -415.0, 'usable': True}, {'selected': ['162.159.200.1']})), \
+             patch.object(t, 'assess_clock', side_effect=fake_assess):
+            self.assertTrue(t.clock_fix(yes=True))
+        self.assertTrue(snippet.is_file())
+        self.assertIn('port 0', snippet.read_text(encoding='utf8'))
+        self.assertTrue(any(c[:2] == ('chronyc', 'makestep') for c in cmds))
+        self.assertTrue(any(c[:2] == ('chronyc', 'waitsync') for c in cmds))
+        self.assertFalse(any('tsubasa-x' in ' '.join(map(str, c)) for c in cmds))
+        self.assertEqual((self.folder/'01.json').read_bytes(), node_before)
+
+    def test_clock_fix_failures_and_alpine_guard(self):
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        # 1. apt-get -s would remove a package -> abort
+        with patch.object(t, '_os_id', return_value='ubuntu'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_apt_plan_removes', return_value=['systemd-timesyncd']):
+            with self.assertRaisesRegex(t.Error, '卸载现有软件包'):
+                t.clock_fix(yes=True)
+
+        # 2. No valid time source after start -> raises, no makestep
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['chronyd'], 'running': ['chronyd'], 'synced': False,
+            'offset': None, 'uncertainty': 0.0, 'source': '', 'notes': [],
+        }), patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_wait_chrony_source', return_value=(None, None)), \
+             patch.object(t, '_probe_cmd', side_effect=AssertionError('must not makestep')):
+            with self.assertRaisesRegex(t.Error, '未选中有效外部时间源'):
+                t.clock_fix(yes=True)
+
+        # 3. Alpine / OpenRC never calls apt or systemctl
+        with patch.object(t, 'OPENRC', True), \
+             patch.object(t, '_os_id', return_value='alpine'), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, 'run', side_effect=AssertionError('must not call apt/systemctl')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('apk add chrony', self.out.getvalue())
+
+    def test_clock_fix_declined_or_noninteractive_never_writes(self):
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        with patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'run', side_effect=AssertionError('should not run')) as run_mock, \
+             patch.object(t, 'interactive_tty', return_value=False):
+            self.assertFalse(t.clock_fix(yes=False))
+            run_mock.assert_not_called()
+        self.assertIn('非交互环境缺少 --yes', self.out.getvalue())
+
+        with patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'run', side_effect=AssertionError('should not run')), \
+             patch.object(t, 'interactive_tty', return_value=True), \
+             patch.object(t, 'confirm', return_value=False):
+            self.assertFalse(t.clock_fix(yes=False))
+        self.assertIn('已取消', self.out.getvalue())
+
+    def test_clock_fix_noop_when_synced_and_refuses_other_ntp(self):
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['chronyd'], 'running': ['chronyd'], 'synced': True,
+            'offset': -0.02, 'uncertainty': 0.5, 'source': 'chrony', 'notes': [],
+        }), patch.object(t, 'run', side_effect=AssertionError('no-op')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('无需修改', self.out.getvalue())
+
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['ntpd'], 'running': ['ntpd'], 'synced': False,
+            'offset': None, 'uncertainty': 0.0, 'source': '', 'notes': [],
+        }), patch.object(t, 'probe_https_clock', return_value=([_sample(-415.0), _sample(-415.0)], [])), \
+             patch.object(t, 'run', side_effect=AssertionError('must not install second ntp')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('检测到已有时间服务：ntpd', self.out.getvalue())
+
+    def test_clock_fix_debian_install_chrony_and_keep_node_untouched(self):
+        d = t.as_multi(line())
+        t.persist(d)
+        node_before = (self.folder/'01.json').read_bytes()
+        conf = self.folder/'chrony.conf'
+        conf.write_text('confdir /etc/chrony/conf.d\n', encoding='utf8')
+        snippet = self.folder/'conf.d'/'99-tsubasa-x-client.conf'
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        cmds = []
+        def fake_run(*args, **kw):
+            cmds.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+        def fake_probe(*args, **kw):
+            cmds.append(args)
+            if args[:2] == ('chronyc', 'makestep'):
+                return (0, '200 OK\n', '')
+            if args[:2] == ('chronyc', 'waitsync'):
+                return (0, 'try: 1, synced: 1\n', '')
+            return (-1, '', '')
+        after_ok = {
+            'utc': '2026-12-24 15:49:47 UTC', 'tz': 'UTC', 'sync_text': '运行中：chrony · 已同步',
+            'offset': -0.01, 'uncertainty': 0.5, 'offset_text': '偏差小于 1 秒（chrony）',
+            'confidence': 'high', 'level': 'ok', 'risk_text': '正常', 'advice': '无需调整',
+            'notes': [], 'local': {'installed': ['chrony'], 'running': ['chrony'], 'synced': True},
+            'offline': True,
+        }
+        orig_assess = t.assess_clock
+        calls = {'n': 0}
+        def fake_assess(**kw):
+            calls['n'] += 1
+            return orig_assess(**kw) if calls['n'] == 1 else after_ok
+        with patch.multiple(t, CHRONY_CONF=conf, CHRONY_SNIPPET=snippet), \
+             patch.object(t, '_os_id', return_value='debian'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, '_apt_plan_removes', return_value=[]), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, 'run', side_effect=fake_run), \
+             patch.object(t, '_probe_cmd', side_effect=fake_probe), \
+             patch.object(t, '_wait_chrony_source', return_value=({'offset': -415.0, 'usable': True}, {'selected': ['162.159.200.1']})), \
+             patch.object(t, 'assess_clock', side_effect=fake_assess):
+            self.assertTrue(t.clock_fix(yes=True))
+        self.assertTrue(snippet.is_file())
+        self.assertIn('port 0', snippet.read_text(encoding='utf8'))
+        self.assertTrue(any(c[:2] == ('chronyc', 'makestep') for c in cmds))
+        self.assertTrue(any(c[:2] == ('chronyc', 'waitsync') for c in cmds))
+        self.assertFalse(any('tsubasa-x' in ' '.join(map(str, c)) for c in cmds))
+        self.assertEqual((self.folder/'01.json').read_bytes(), node_before)
+
+    def test_clock_fix_failures_and_alpine_guard(self):
+        samples = [_sample(-415.0, 0.1, u) for u in t.CLOCK_HTTPS_URLS]
+        # 1. apt-get -s would remove a package -> abort
+        with patch.object(t, '_os_id', return_value='ubuntu'), \
+             patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/bin/{c}' if c in ('apt-get', 'systemctl') else None), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_apt_plan_removes', return_value=['systemd-timesyncd']):
+            with self.assertRaisesRegex(t.Error, '卸载现有软件包'):
+                t.clock_fix(yes=True)
+
+        # 2. No valid time source after start -> raises, no makestep
+        with patch.object(t, 'collect_local_clock', return_value={
+            'installed': ['chronyd'], 'running': ['chronyd'], 'synced': False,
+            'offset': None, 'uncertainty': 0.0, 'source': '', 'notes': [],
+        }), patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, '_wait_chrony_source', return_value=(None, None)), \
+             patch.object(t, '_probe_cmd', side_effect=AssertionError('must not makestep')):
+            with self.assertRaisesRegex(t.Error, '未选中有效外部时间源'):
+                t.clock_fix(yes=True)
+
+        # 3. Alpine / OpenRC never calls apt or systemctl
+        with patch.object(t, 'OPENRC', True), \
+             patch.object(t, '_os_id', return_value='alpine'), \
+             patch.object(t, 'probe_https_clock', return_value=(samples, [])), \
+             patch.object(t, 'run', side_effect=AssertionError('must not call apt/systemctl')):
+            self.assertFalse(t.clock_fix(yes=True))
+        self.assertIn('apk add chrony', self.out.getvalue())

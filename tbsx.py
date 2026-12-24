@@ -1328,6 +1328,10 @@ def install(args):
     try:
         clock_report = assess_clock(offline=bool(args.archive) or bool(getattr(args,'offline',False)))
         print_clock_report(clock_report, compact=True)
+        if (clock_report['level'] in ('warn', 'critical') and interactive_tty()
+                and not args.accept_rc and not args.archive):
+            if confirm('检测到系统时间偏差风险，是否现在进入时间修复（默认跳过）？', default=False):
+                clock_fix(yes=False)
     except Exception:
         print('  时间检查暂不可用，可运行 tbsx clock status 单独检查。')
     if args.bbr:
@@ -2195,6 +2199,206 @@ def clock_status(offline=False, strict=False):
     return report
 
 
+CHRONY_CONF = Path('/etc/chrony/chrony.conf')
+CHRONY_SNIPPET = Path('/etc/chrony/conf.d/99-tsubasa-x-client.conf')
+
+
+def _os_id():
+    try:
+        return platform.freedesktop_os_release().get('ID', '').lower()
+    except (AttributeError, OSError):
+        return ''
+
+
+def _apt_plan_removes(pkg):
+    rc, out, err = _probe_cmd('apt-get', '-s', 'install', '--no-install-recommends', pkg, timeout=20)
+    if rc != 0:
+        raise Error(f'apt-get 安装计划检查失败：{(err or out).strip()[:200]}')
+    removed = []
+    for line in out.splitlines():
+        if line.startswith('Remv '):
+            parts = line.split()
+            if len(parts) > 1:
+                removed.append(parts[1])
+    return removed
+
+
+def _chrony_unit_name():
+    for unit in ('chrony', 'chronyd'):
+        inst, act = _service_state(unit)
+        if inst or act:
+            return unit
+    return 'chrony'
+
+
+def _wait_chrony_source(attempts=10, interval=1.0):
+    for idx in range(attempts):
+        rc_t, out_t, _ = _probe_cmd('chronyc', '-n', 'tracking', timeout=3)
+        rc_s, out_s, _ = _probe_cmd('chronyc', '-n', 'sources', timeout=3)
+        if rc_t == 0 and rc_s == 0:
+            tr = _parse_chrony_tracking(out_t)
+            src = _parse_chrony_sources(out_s)
+            if tr and tr['usable'] and src['selected']:
+                return tr, src
+        if idx + 1 < attempts:
+            time.sleep(interval)
+    return None, None
+
+
+def _write_chrony_client_snippet():
+    if not CHRONY_CONF.is_file():
+        return None
+    conf_text = CHRONY_CONF.read_text(encoding='utf8', errors='replace')
+    if 'confdir /etc/chrony/conf.d' not in conf_text:
+        return None
+    if CHRONY_SNIPPET.exists() or CHRONY_SNIPPET.is_symlink():
+        return None
+    CHRONY_SNIPPET.parent.mkdir(parents=True, exist_ok=True)
+    atomic(CHRONY_SNIPPET, MARK + '\nport 0\n', 0o644)
+    return str(CHRONY_SNIPPET)
+
+
+def clock_fix(*, yes=False, offline=False):
+    report = clock_status(offline=offline)
+    local = report['local']
+    if report['level'] == 'ok' and local['running'] and local['synced']:
+        print('  系统时间已同步且偏差正常，无需修改。')
+        return False
+
+    running_svcs = set(local['running'])
+    installed_svcs = set(local['installed'])
+    has_chrony = any(s.startswith('chrony') for s in installed_svcs) or bool(shutil.which('chronyc'))
+    has_timesyncd = 'systemd-timesyncd' in installed_svcs
+    other_ntp = [s for s in installed_svcs if s in ('ntpd', 'ntp', 'openntpd', 'ntpsec')]
+
+    # Never install a second NTP daemon or touch another NTP server's config.
+    if other_ntp:
+        print(f"  检测到已有时间服务：{', '.join(other_ntp)}。为避免冲突，不自动安装或替换配置。")
+        print('  请检查现有 NTP 服务状态与上游可达性（UDP 123），校时后用原节点重新连接。')
+        return False
+
+    os_id = _os_id()
+    can_apt = (not OPENRC) and os_id in ('debian', 'ubuntu') and bool(shutil.which('apt-get')) and bool(shutil.which('systemctl'))
+
+    plan = []
+    mode = ''
+    if has_chrony and not has_timesyncd:
+        mode = 'reuse-chrony'
+        unit = _chrony_unit_name()
+        if not any(s.startswith('chrony') for s in running_svcs):
+            plan.append(f'启动并设为开机自启：{unit}')
+        plan.append('等待 chrony 选中有效外部时间源，必要时执行 chronyc makestep 并验证同步')
+    elif has_timesyncd and 'systemd-timesyncd' in running_svcs and not has_chrony:
+        mode = 'reuse-timesyncd'
+        plan.append('复用现有 systemd-timesyncd，执行 timedatectl set-ntp true 并等待同步')
+    elif not installed_svcs and can_apt:
+        mode = 'install-chrony'
+        removed = _apt_plan_removes('chrony')
+        if removed:
+            raise Error(f"安装 chrony 将卸载现有软件包（{', '.join(removed)}），已停止自动安装。")
+        plan.append('通过 apt-get 安装 chrony（仅客户端，写入专属 port 0 配置片段，不开放 NTP 服务端口）')
+        plan.append('启用 chrony 开机自启，等待外部时间源，必要时执行 chronyc makestep 并验证')
+    else:
+        print('  当前平台或现有时间服务组合不支持自动修复。')
+        if OPENRC:
+            print('  Alpine 手动建议：apk add chrony && rc-update add chronyd default && rc-service chronyd start')
+        elif has_timesyncd and not ('systemd-timesyncd' in running_svcs):
+            print('  手动建议：systemctl enable --now systemd-timesyncd && timedatectl set-ntp true')
+        else:
+            print('  手动建议：安装并启用系统自带 chrony / systemd-timesyncd，确保 UDP 123 出站可达。')
+        return False
+
+    print('\n  拟执行操作：')
+    for step in plan:
+        print(f'    - {step}')
+    print('  风险提示：系统级时间跳变可能影响定时任务、数据库、日志与活跃会话。')
+    print('  本操作不会重启 Tsubasa 节点，也不会修改节点配置或设备密钥。')
+
+    if not yes:
+        if not interactive_tty():
+            print('  非交互环境缺少 --yes 确认参数，未执行任何修改。')
+            return False
+        if not confirm('确认执行上述校时操作？', default=False):
+            print('  已取消，未执行任何修改。')
+            return False
+
+    changes = {'mode': mode, 'installed_pkg': [], 'snippets': [], 'services': []}
+    if mode == 'install-chrony':
+        with working('安装并配置 chrony'):
+            run('apt-get', 'update', timeout=120)
+            run('apt-get', 'install', '--no-install-recommends', '-y', 'chrony', timeout=180)
+            changes['installed_pkg'].append('chrony')
+            snippet = _write_chrony_client_snippet()
+            if snippet:
+                changes['snippets'].append(snippet)
+            unit = _chrony_unit_name()
+            run('systemctl', 'enable', '--now', unit, timeout=30)
+            if snippet:
+                run('systemctl', 'restart', unit, timeout=30)
+            changes['services'].append(unit)
+    elif mode == 'reuse-chrony':
+        unit = _chrony_unit_name()
+        if not any(s.startswith('chrony') for s in running_svcs):
+            if OPENRC:
+                run('rc-service', unit, 'start', timeout=30)
+            else:
+                run('systemctl', 'enable', '--now', unit, timeout=30)
+            changes['services'].append(unit)
+    elif mode == 'reuse-timesyncd':
+        run('timedatectl', 'set-ntp', 'true', timeout=20)
+        for _ in range(8):
+            rc, out, _ = _probe_cmd('timedatectl', 'show', timeout=3)
+            if rc == 0 and _parse_timedatectl(out)['synced']:
+                break
+            time.sleep(1.0)
+        after = assess_clock(offline=True)
+        print_clock_report(after)
+        if not after['local']['synced']:
+            raise Error('systemd-timesyncd 尚未完成同步，请检查 UDP 123 出站可达性与虚拟化权限。')
+        print('  ✓ 时间同步已启用。请用原节点重新连接测试握手与双向流量。')
+        return True
+
+    if BASE.is_dir():
+        with contextlib.suppress(OSError):
+            write_json(BASE / 'clock-fix.json', changes)
+
+    with working('等待 chrony 获取外部时间源'):
+        tr, src = _wait_chrony_source()
+    if not tr or not src:
+        raise Error('chrony 未选中有效外部时间源，未执行跳时。请检查 UDP 123 出站可达性或虚拟化时钟权限。')
+
+    if abs(tr['offset']) > 2.0:
+        rc, out, err = _probe_cmd('chronyc', 'makestep', timeout=10)
+        if rc != 0:
+            raise Error(f'chronyc makestep 执行失败（可能缺少虚拟化校时权限）：{(err or out).strip()[:200]}')
+
+    with working('验证时钟同步结果'):
+        rc_w, out_w, err_w = _probe_cmd('chronyc', 'waitsync', '12', '2', '0', '5', timeout=70)
+    if rc_w != 0:
+        raise Error(f'chrony 同步验证未通过：{(err_w or out_w).strip()[:200]}。请检查网络与 chronyc sources。')
+
+    after = assess_clock(offline=True)
+    print_clock_report(after)
+    if after['level'] != 'ok':
+        raise Error('校时后状态仍未达到正常，请检查 chronyc tracking 与 chronyc sources。')
+    print('  ✓ 校时完成，Tsubasa 节点与设备密钥未改动。')
+    print('  请使用原节点重新连接，通过设备会话与双向流量确认恢复。')
+    if changes['snippets'] or changes['installed_pkg']:
+        print('  说明：已发生的系统时间跳变不可撤销；卸载 Tsubasa-X 不会卸载系统时间服务。')
+        if changes['snippets']:
+            print(f"  如需还原客户端配置片段，可删除 {changes['snippets'][0]} 后重启 chrony。")
+    return True
+
+
+def clock_menu_interactive():
+    rep = clock_status(offline=False)
+    if rep['level'] == 'ok' and rep['local']['running'] and rep['local']['synced']:
+        return False
+    if interactive_tty() and confirm('是否进入时间同步修复向导（默认否）？', default=False):
+        return clock_fix(yes=False)
+    return False
+
+
 def bbr_version():
     path = Path('/sys/module/tcp_bbr/version')
     if path.exists():
@@ -2601,8 +2805,12 @@ def dispatch(a):
         return install(a)
     if cmd == 'clock':
         if a.action == 'status':
+            if getattr(a, 'interactive', False):
+                return clock_menu_interactive()
             return clock_status(offline=getattr(a,'offline',False), strict=getattr(a,'strict',False))
-        raise Error('时间自动修复功能尚未启用，请使用 tbsx clock status 查看当前状态。')
+        if a.action == 'fix':
+            return clock_fix(yes=getattr(a,'yes',False), offline=getattr(a,'offline',False))
+        raise Error('未知的 clock 子命令')
     need((BASE/'installed.json').exists(), '尚未安装，请先运行安装入口')
     if cmd=='device':
         return device_action(a)
@@ -2774,6 +2982,9 @@ def parser():
     clk_st = clk.add_parser('status', help='只读检查系统时间与握手风险')
     clk_st.add_argument('--offline', action='store_true', help='仅读取本机状态，不发起外部 HTTPS 探测')
     clk_st.add_argument('--strict', action='store_true', help='时钟非正常时返回非零退出码')
+    clk_fx = clk.add_parser('fix', help='显式确认后修复系统时间同步（不重启 Tsubasa 节点）')
+    clk_fx.add_argument('--yes', action='store_true', help='非交互环境下明确确认允许安装/启动同步服务并可能跳时')
+    clk_fx.add_argument('--offline', action='store_true', help='初始诊断不发起外部 HTTPS 探测')
     for cmd in ('backup','uninstall','update-ui','guide','check-update','update','rollback-ui','rollback-core'):
         sub.add_parser(cmd)
     return p
