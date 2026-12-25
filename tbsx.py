@@ -32,7 +32,7 @@ import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-VERSION = '0.2.0-beta.3'
+VERSION = '0.2.0-beta.4'
 RC6_SHA256 = '55925744919c653a5d1c2852486942c365c87c4df212a389b5bdb289bb57ba8e'
 RC2_SHA256 = '9f5d26372fdbe92a1e134fc7496658cc66ca494dbbab26c8d2656e407f667f0d'
 RC3_SHA256 = '8250b85e3c03b36f9d7e0734d8d2f643808351951c5fa8746bd239bb520321bc'
@@ -69,6 +69,8 @@ UNIT = Path('/etc/systemd/system/tsubasa-x@.service')
 CORE = LIB / CORE_VERSION / 'tsubasa-tun'
 BBR_CONF = Path('/etc/sysctl.d/99-tsubasa-x-bbr.conf')
 FORWARD_LEASE = Path('/run/tsubasa-x.forward')
+LOCK_DIR = Path('/run/lock/tsubasa-x')
+NFT_CONF = Path('/etc/nftables.conf')
 OPENRC = Path('/etc/alpine-release').exists() and not Path('/run/systemd/system').is_dir()
 INIT_DIR = Path('/etc/init.d')
 RUNLEVEL = Path('/etc/runlevels/default')
@@ -243,7 +245,8 @@ def read_json(file):
 @contextlib.contextmanager
 def lock(name, wait=False):
     import fcntl
-    with (BASE / (name + '.lock')).open('a') as fd:
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (LOCK_DIR / (name + '.lock')).open('a') as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -572,6 +575,24 @@ def occupied():
     return result
 
 
+def listening_ports():
+    """System-wide listening TCP+UDP ports so node ports avoid x-ui / realm / xray."""
+    if not shutil.which('ss'):
+        return set()
+    rc, out, _ = _probe_cmd('ss', '-H', '-lntu', timeout=5)
+    if rc != 0:
+        return set()
+    found = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        port = parts[4].rsplit(':', 1)[-1]
+        if port.isdigit():
+            found.add(int(port))
+    return found
+
+
 def check_ports(interval, lines, skip=None):
     for i, other in lines.items():
         if i != skip and set(interval).intersection(ports(other['ports'])):
@@ -579,6 +600,10 @@ def check_ports(interval, lines, skip=None):
 
 
 def bind_check(interval):
+    interval_set = set(interval)
+    if interval_set:
+        busy = listening_ports() & interval_set
+        need(not busy, '端口已被其他服务监听（TCP/UDP）：' + ', '.join(map(str, sorted(busy))) + '；请更换端口')
     with contextlib.ExitStack() as stack:
         for port in interval:
             sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -590,7 +615,7 @@ def bind_check(interval):
 
 def auto_ports(lines):
     lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
-    taken = set(occupied()) | set(range(lo,hi+1))
+    taken = set(occupied()) | listening_ports() | set(range(lo,hi+1))
     for d in lines.values():
         taken.update(ports(d['ports']))
     for s in Path('/proc/sys/net/ipv4/ip_local_reserved_ports').read_text().strip().split(','):
@@ -719,7 +744,13 @@ def change(d, old=None, online=True, boot=True):
     else:
         need(not any(f.exists() or f.is_symlink() for f in (BASE/(i+'.toml'),rules_path(i),peer_path(i),socket_path(i))), '发现同名资源，请检查残留')
     existing = set(ports(old['ports'])) if old and online else set()
-    bind_check(set(ports(d['ports'])) - existing)
+    new_ports = set(ports(d['ports'])) - existing
+    if new_ports:
+        counted = nft_counted_ports() & set(ports(d['ports']))
+        if counted:
+            print(paint('  提示：端口 ' + ', '.join(map(str, sorted(counted))) +
+                        ' 已被第三方 nftables 计数规则匹配，非阻断但可能与其他面板混算流量。', '33'))
+    bind_check(new_ports)
     if old:
         stop(i)
     elif OPENRC:
@@ -908,7 +939,7 @@ def _version_line(label, current, latest, core=False):
     key = _version_key(latest, core)
     local = _version_key(current, core)
     if latest == '':
-        hint = '暂无匹配发布'
+        hint = '暂无匹配发布（当前使用主分支脚本）'
     elif key is None or local is None:
         hint = '未检查或检查失败 · 主菜单选 4 → 1'
     elif key > local:
@@ -1301,7 +1332,10 @@ def install(args):
     binary = download(arch, args.archive)
     source = Path(__file__).read_bytes()
     created = []
+    base_created = not BASE.exists()
     try:
+        BASE.mkdir(mode=0o700, exist_ok=True)
+        need(BASE.is_dir() and not BASE.is_symlink(), '配置目录 /etc/tsubasa-x 异常')
         BIN.parent.mkdir(mode=0o755,exist_ok=True)
         CORE.parent.mkdir(parents=True, mode=0o700)
         files = [(CORE,binary,0o755),(BIN,source,0o755),(LEGACY_BIN,alias_script(),0o755)]
@@ -1321,6 +1355,9 @@ def install(args):
         for folder in (CORE.parent,LIB):
             with contextlib.suppress(OSError):
                 folder.rmdir()
+        if base_created:
+            with contextlib.suppress(OSError):
+                BASE.rmdir()
         if not OPENRC:
             run('systemctl','daemon-reload')
         raise
@@ -1364,22 +1401,128 @@ def wan():
     return dev
 
 
-def firewall_check():
-    for unit in ('firewalld','nftables'):
-        if OPENRC:
-            active = (INIT_DIR / unit).exists() and run('rc-service',unit,'status',allowed=(0,3)).returncode == 0
+_NFT_VERDICTS = frozenset(('accept','drop','reject','jump','goto','queue','return',
+                           'dnat','snat','masquerade','redirect','tproxy','dup'))
+_IPT_MIRROR = frozenset((
+    ('filter','INPUT'),('filter','FORWARD'),('filter','OUTPUT'),
+    ('nat','PREROUTING'),('nat','POSTROUTING'),('nat','INPUT'),('nat','OUTPUT'),
+    ('mangle','PREROUTING'),('mangle','INPUT'),('mangle','FORWARD'),
+    ('mangle','OUTPUT'),('mangle','POSTROUTING'),
+    ('raw','PREROUTING'),('raw','OUTPUT'),
+))
+
+
+def unit_active(unit):
+    if OPENRC:
+        return (INIT_DIR / unit).exists() and run('rc-service',unit,'status',allowed=(0,3)).returncode == 0
+    return run('systemctl','is-active','--quiet',unit,allowed=(0,3,4)).returncode == 0
+
+
+def _extract_nft_ports(obj, out):
+    if isinstance(obj, dict):
+        m = obj.get('match')
+        if isinstance(m, dict):
+            left = m.get('left')
+            if isinstance(left, dict) and isinstance(left.get('payload'), dict) and left['payload'].get('field') in ('dport', 'sport'):
+                right = m.get('right')
+                if isinstance(right, int):
+                    out.add(right)
+                elif isinstance(right, dict) and isinstance(right.get('range'), list) and len(right['range']) == 2:
+                    a, b = right['range']
+                    if isinstance(a, int) and isinstance(b, int) and 0 < a <= b <= 65535 and b - a <= 256:
+                        out.update(range(a, b + 1))
+        for v in obj.values():
+            _extract_nft_ports(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_nft_ports(item, out)
+
+
+def nft_inventory():
+    """Classify kernel nftables ruleset into passive/counting chains vs verdict-altering chains."""
+    if not shutil.which('nft'):
+        return [], [], set()
+    rows = json.loads(output('nft','-j','list','ruleset')).get('nftables', [])
+    ruled = {}
+    for row in rows:
+        r = row.get('rule')
+        if isinstance(r, dict):
+            ruled.setdefault((r.get('family'), r.get('table'), r.get('chain')), []).append(r)
+    counting, verdict, counted_ports = [], [], set()
+    for row in rows:
+        chain = row.get('chain')
+        if not isinstance(chain, dict):
+            continue
+        fam, table, name = chain.get('family'), chain.get('table'), chain.get('name')
+        if fam in ('ip','ip6') and (table, name) in _IPT_MIRROR:
+            continue
+        acts = set()
+        policy = str(chain.get('policy') or 'accept').lower()
+        if policy != 'accept':
+            acts.add('policy=' + policy)
+        chain_rules = ruled.get((fam, table, name), ())
+        for rule in chain_rules:
+            for expr in rule.get('expr') or ():
+                if isinstance(expr, dict):
+                    acts |= _NFT_VERDICTS & set(expr)
+        info = (fam, table, name, chain.get('hook'), sorted(acts))
+        if acts:
+            verdict.append(info)
         else:
-            active = run('systemctl','is-active','--quiet',unit,allowed=(0,3,4)).returncode == 0
-        if active:
-            raise Error(f'{unit} 正在管理规则，首版不覆盖该环境。不要为安装而关闭防火墙。')
-    if shutil.which('nft'):
-        rules = json.loads(output('nft','-j','list','ruleset'))['nftables']
-        for row in rules:
-            chain = row.get('chain', {})
-            if chain.get('family') in ('ip','inet') and chain.get('hook') in ('input','forward','postrouting'):
-                need(chain.get('family') == 'ip' and (chain.get('table'),chain.get('name')) in
-                     (('filter','INPUT'),('filter','FORWARD'),('nat','POSTROUTING')) and
-                     'nf_tables' in output('iptables','--version'), '检测到独立 nftables 或混合规则，拒绝自动修改')
+            counting.append(info)
+            for rule in chain_rules:
+                _extract_nft_ports(rule.get('expr'), counted_ports)
+    return counting, verdict, counted_ports
+
+
+def nft_counted_ports():
+    try:
+        _, _, cports = nft_inventory()
+        return cports
+    except Exception:
+        return set()
+
+
+def nftables_conf_flushes():
+    if OPENRC or not NFT_CONF.is_file():
+        return False
+    try:
+        return bool(re.search(r'(?m)^\s*flush\s+ruleset\b', NFT_CONF.read_text(errors='replace')))
+    except OSError:
+        return False
+
+
+def iptables_is_nft():
+    try:
+        return 'nf_tables' in output('iptables','--version')
+    except FAILURES:
+        return False
+
+
+def firewall_check(strict=True):
+    if unit_active('firewalld'):
+        raise Error('firewalld 正在管理规则，首版不覆盖该环境。不要为安装而关闭防火墙。')
+    is_nft_backend = iptables_is_nft()
+    counting, verdict, _ = nft_inventory()
+    relevant_verdict = [x for x in verdict if is_nft_backend and x[0] in ('ip', 'inet') and x[3] in ('prerouting', 'input', 'forward', 'output', 'postrouting', None)]
+    if relevant_verdict:
+        detail = '、'.join(f'{fam} {t} 链 {n}（{",".join(a)}）' for fam,t,n,h,a in relevant_verdict)
+        fam0, tab0 = relevant_verdict[0][0], relevant_verdict[0][1]
+        message = (
+            f'检测到会改写报文判定的第三方 nftables 规则：{detail}。\n'
+            '  本工具只插入带 tsubasa-x:<id> 注释的 iptables 规则，不会修改或清空上述表。\n'
+            f'  只读排查命令：nft list table {fam0} {tab0}  |  systemctl cat nftables  |  grep -n "flush" /etc/nftables.conf'
+        )
+        if strict:
+            raise Error(message)
+        print(paint('  警告：' + message, '1;33'))
+    if counting:
+        names = '、'.join(sorted({f'{fam} {t}' for fam,t,n,h,a in counting}))
+        print(f'  检测到无判定动作的 nftables 表：{names}（空表或纯计数表，只读共存，不会修改）')
+    if is_nft_backend and unit_active('nftables') and nftables_conf_flushes():
+        print(paint('  警告：/etc/nftables.conf 含 flush ruleset（当前 iptables 为 nf_tables 后端）；'
+                    '执行 systemctl reload/restart/stop nftables 会清空全部表（含本工具规则），'
+                    '之后请运行 tbsx firewall fix 或 tbsx restart 01 恢复。','1;33'))
     for table,chain in [('filter','INPUT'),('filter','FORWARD'),('nat','POSTROUTING')]:
         output('iptables','-w','5','-t',table,'-S',chain)
 
@@ -1460,7 +1603,7 @@ def net_up(d):
     i = d['id']
     in_sync(d)
     check_ports(ports(d['ports']), records(), i)
-    firewall_check()
+    firewall_check(strict=False)
     dev = wan()
     need(not (Path('/sys/class/net') / interface(i)).exists(), '网卡名称冲突')
     need(not any(network(d).overlaps(net) for net in routes()), '隧道网段与本机路由冲突')
@@ -1485,8 +1628,7 @@ def net_up(d):
 
 
 def firewall(action):
-    if action == 'fix':
-        firewall_check()
+    firewall_check(strict=(action == 'fix'))
     missing = []
     for i in records():
         if not running(i):
@@ -1500,7 +1642,7 @@ def firewall(action):
                 if not ipt(spec,'-C'):
                     ipt(spec,'-I')
         ok = all(ipt(s,'-C') for s in specs)
-        print(i, '本机规则存在' if ok else '缺少规则', '· 云安全组未验证')
+        print(i, '本机规则存在' if ok else f'缺少规则（可执行 tbsx firewall fix 或 tbsx restart {i} 恢复）', '· 云安全组未验证')
         if not ok:
             missing.append(i)
     need(not missing, '请检查线路规则：'+', '.join(missing))
@@ -3585,9 +3727,10 @@ def main():
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['LC_ALL'] = 'C.UTF-8'
     os.umask(0o077)
-    if a.cmd == 'install':
-        BASE.mkdir(mode=0o700,exist_ok=True)
-    need(BASE.is_dir() and not BASE.is_symlink() and BASE.stat().st_uid==0 and BASE.stat().st_mode & 0o077 == 0, '需要 root 私有的 /etc/tsubasa-x（0700）')
+    if a.cmd != 'install':
+        need(BASE.is_dir() and not BASE.is_symlink() and BASE.stat().st_uid==0 and BASE.stat().st_mode & 0o077 == 0, '需要 root 私有的 /etc/tsubasa-x（0700）')
+    elif BASE.exists():
+        need(BASE.is_dir() and not BASE.is_symlink() and BASE.stat().st_uid==0 and BASE.stat().st_mode & 0o077 == 0, '需要 root 私有的 /etc/tsubasa-x（0700）')
     if a.cmd:
         execute(a)
     else:

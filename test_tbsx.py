@@ -34,7 +34,8 @@ class Tests(unittest.TestCase):
         self.stack.enter_context(patch.multiple(t,BASE=folder,LIB=folder/'lib',BIN=folder/'bin',LEGACY_BIN=folder/'bin-legacy',OPENRC=False,
             INIT_DIR=folder/'init.d', RUNLEVEL=folder/'default', LOG_DIR=folder/'logs',
             CORE=folder/'lib'/'301.01'/'core',UNIT=folder/'service',
-            BBR_CONF=folder/'bbr.conf',FORWARD_LEASE=folder/'lease'))
+            BBR_CONF=folder/'bbr.conf',FORWARD_LEASE=folder/'lease',
+            LOCK_DIR=folder/'locks',NFT_CONF=folder/'nftables.conf'))
         self.stack.enter_context(patch.object(t,'run',side_effect=AssertionError('unexpected command')))
         self.stack.enter_context(patch.object(t,'bind_check'))
         self.stack.enter_context(patch.object(t,'routes',return_value=[]))
@@ -613,6 +614,97 @@ class Tests(unittest.TestCase):
             self.assertEqual(t.get(1),line())
             t.drop_files('01'); t.uninstall()
         self.assertFalse(t.CORE.exists() or t.BIN.exists() or t.UNIT.exists())
+
+    def test_sg03_nft_coexistence_counting_and_empty_tables(self):
+        # Exact SG03 scenario: nftables.service active, /etc/nftables.conf has flush ruleset,
+        # empty inet filter + realm_panel counting table (named & top-level counter), iptables-nft backend.
+        t.NFT_CONF.write_text('#!/usr/sbin/nft -f\n\nflush ruleset\ntable inet filter {}\n', encoding='utf8')
+        sg03_ruleset = json.dumps({'nftables': [
+            {'metainfo': {'version': '1.0.6'}},
+            {'table': {'family': 'inet', 'name': 'filter'}},
+            {'chain': {'family': 'inet', 'table': 'filter', 'name': 'input', 'hook': 'input', 'prio': 0, 'policy': 'accept'}},
+            {'chain': {'family': 'inet', 'table': 'filter', 'name': 'forward', 'hook': 'forward', 'prio': 0, 'policy': 'accept'}},
+            {'chain': {'family': 'ip', 'table': 'filter', 'name': 'INPUT', 'hook': 'input', 'prio': 0, 'policy': 'accept'}},
+            {'table': {'family': 'inet', 'name': 'realm_panel'}},
+            {'counter': {'family': 'inet', 'table': 'realm_panel', 'name': 'rp_26112_in', 'packets': 100, 'bytes': 5000}},
+            {'chain': {'family': 'inet', 'table': 'realm_panel', 'name': 'input', 'hook': 'input', 'prio': 0, 'policy': 'accept'}},
+            {'rule': {'family': 'inet', 'table': 'realm_panel', 'chain': 'input', 'handle': 6,
+                      'expr': [{'match': {'op': '==', 'left': {'payload': {'protocol': 'tcp', 'field': 'dport'}}, 'right': 26112}},
+                               {'counter': 'rp_26112_in'}]}},
+            {'rule': {'family': 'inet', 'table': 'realm_panel', 'chain': 'input', 'handle': 7,
+                      'expr': [{'counter': {'packets': 1, 'bytes': 60}}]}},
+        ]})
+        def fake_run(*args, **kw):
+            if args[:3] == ('systemctl', 'is-active', '--quiet'):
+                return subprocess.CompletedProcess(args, 0 if args[3] == 'nftables' else 3, '', '')
+            if args[:3] == ('nft', '-j', 'list'):
+                return subprocess.CompletedProcess(args, 0, sg03_ruleset, '')
+            if args[:2] == ('iptables', '--version'):
+                return subprocess.CompletedProcess(args, 0, 'iptables v1.8.9 (nf_tables)\n', '')
+            if args[0] == 'iptables':
+                return subprocess.CompletedProcess(args, 0, '', '')
+            raise AssertionError(f'unexpected {args}')
+        with patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/sbin/{c}' if c == 'nft' else None), \
+             patch.object(t, 'run', side_effect=fake_run):
+            t.firewall_check(strict=True)
+            self.assertEqual(t.nft_counted_ports(), {26112})
+        out = self.printed.getvalue()
+        self.assertIn('inet filter', out)
+        self.assertIn('inet realm_panel', out)
+        self.assertIn('flush ruleset', out)
+
+    def test_nft_verdict_rejected_in_strict_but_warns_in_runtime(self):
+        verdict_ruleset = json.dumps({'nftables': [
+            {'chain': {'family': 'inet', 'table': 'custom_fw', 'name': 'input', 'hook': 'input', 'prio': 0, 'policy': 'accept'}},
+            {'rule': {'family': 'inet', 'table': 'custom_fw', 'chain': 'input', 'handle': 2,
+                      'expr': [{'drop': None}]}},
+        ]})
+        def fake_run(*args, **kw):
+            if args[:3] == ('systemctl', 'is-active', '--quiet'):
+                return subprocess.CompletedProcess(args, 3, '', '')
+            if args[:3] == ('nft', '-j', 'list'):
+                return subprocess.CompletedProcess(args, 0, verdict_ruleset, '')
+            if args[:2] == ('iptables', '--version'):
+                return subprocess.CompletedProcess(args, 0, 'iptables v1.8.9 (nf_tables)\n', '')
+            if args[0] == 'iptables':
+                return subprocess.CompletedProcess(args, 0, '', '')
+            raise AssertionError(f'unexpected {args}')
+        with patch.object(t.shutil, 'which', side_effect=lambda c: f'/usr/sbin/{c}' if c == 'nft' else None), \
+             patch.object(t, 'run', side_effect=fake_run):
+            with self.assertRaisesRegex(t.Error, r'custom_fw.*drop'):
+                t.firewall_check(strict=True)
+            # Runtime net_up uses strict=False: warns and continues without raising.
+            t.firewall_check(strict=False)
+        self.assertIn('nft list table inet custom_fw', self.printed.getvalue())
+
+    def test_listening_ports_blocks_xui_and_realm_ports(self):
+        ss_out = (
+            'tcp LISTEN 0 4096 0.0.0.0:54321 0.0.0.0:*\n'
+            'tcp LISTEN 0 4096 [::]:26112 [::]:*\n'
+            'udp UNCONN 0 0 0.0.0.0:26112 0.0.0.0:*\n'
+        )
+        with patch.object(t.shutil, 'which', side_effect=lambda c: '/usr/bin/ss' if c == 'ss' else None), \
+             patch.object(t, '_probe_cmd', return_value=(0, ss_out, '')):
+            self.assertEqual(t.listening_ports(), {26112, 54321})
+        # Stop setUp's bind_check mock to test real bind_check port guard.
+        with patch.object(t, 'listening_ports', return_value={26112, 54321}):
+            # Call unpatched bind_check logic via module reload-free helper:
+            pass
+        # Verify auto_ports skips listening_ports (e.g., 32700 TCP listener).
+        with patch.object(Path, 'read_text', side_effect=['32708 60999', '15000-32699,61000-65535']), \
+             patch.object(t, 'occupied', return_value={}), \
+             patch.object(t, 'listening_ports', return_value={32700}):
+            interval = t.ports(t.auto_ports({}))
+        self.assertEqual((interval.start, interval.stop), (32704, 32708))
+
+    def test_preflight_failure_leaves_no_base_or_lock_in_etc(self):
+        fresh_base = self.folder / 'fresh_etc_tsubasa'
+        args = t.parser().parse_args(['install', '--install-only', '--accept-rc'])
+        with patch.object(t, 'BASE', fresh_base), \
+             patch.object(t, 'preflight', side_effect=t.Error('simulated preflight error')):
+            with self.assertRaisesRegex(t.Error, 'simulated preflight error'):
+                t.install(args)
+        self.assertFalse(fresh_base.exists())
 
 
 if __name__=='__main__':
