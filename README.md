@@ -21,7 +21,7 @@
 curl -fsSL https://raw.githubusercontent.com/Drsakura/tsubasa-x/main/install.sh | sh
 ```
 
-装完自动进入菜单，以后输入 **`tbsx`** 即可打开。
+首次安装和重新运行上方命令时，脚本会自动检查并补装缺失的系统依赖（包括 iptables），无需确认。不会自动关闭防火墙。装完自动进入菜单，以后输入 **`tbsx`** 即可打开。
 
 > [!WARNING]
 > **破坏性更新：Wire v1 → v2。** 300/301 系列和未适配 Wire v2 的第三方客户端无法连接。310.29 与 310.34 互通。

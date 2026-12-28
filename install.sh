@@ -4,6 +4,41 @@ set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 fail() { echo "Tsubasa-X：$*" >&2; exit 1; }
+missing_packages() {
+    set --
+    [ -x /usr/bin/python3 ] || set -- "$@" python3
+    if ! command -v ss >/dev/null || ! ip -j -4 route show default >/dev/null 2>&1; then
+        set -- "$@" iproute2
+    fi
+    command -v iptables >/dev/null || set -- "$@" iptables
+    if ! command -v sysctl >/dev/null; then
+        if [ "$manager" = apk ]; then set -- "$@" procps-ng; else set -- "$@" procps; fi
+    fi
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || set -- "$@" ca-certificates
+    echo "$*"
+}
+ensure_dependencies() {
+    manager=apt
+    if [ -f /etc/alpine-release ]; then manager=apk; fi
+    # Only fixed package names from missing_packages are split here.
+    set -- $(missing_packages)
+    [ "$#" -gt 0 ] || return 0
+    echo "  正在自动补齐依赖：$*"
+    if [ "$manager" = apk ]; then
+        apk add --no-cache "$@" </dev/null || fail "无法安装 $*，请检查 Alpine 软件源和网络后重试。"
+    else
+        command -v apt-get >/dev/null || fail "找不到 apt-get，请用系统包管理器安装：$*"
+        apt-get update </dev/null || fail '更新软件包索引失败，请检查软件源和网络后重试。'
+        DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends --no-remove -y "$@" </dev/null ||
+            fail "无法安装 $*，请检查上方软件包错误后重试。"
+    fi
+    remaining=$(missing_packages)
+    [ -z "$remaining" ] || fail "安装后仍缺少或无法使用：$remaining，请检查上方安装日志和系统权限。"
+}
+open_existing() {
+    (ensure_dependencies) || echo '  自动补装未完成，仍尝试打开原菜单。' >&2
+    exec "$1"
+}
 main() {
 if [ "${1:-}" = --help ]; then
     echo 'sh install.sh [--host HOST] [--name NAME] [--port 15300-15303] [--paths 4] [--rate MBPS] [--install-only] [--archive PATH] [--accept-rc]'
@@ -27,10 +62,10 @@ if [ "$#" -eq 0 ]; then
     [ -t 0 ] || fail '请在交互式 SSH 终端运行，或保存脚本并指定安装参数。'
     if [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tbsx ]; then
         echo '已安装，进入现有管理菜单（不会重装或升级）。'
-        exec /usr/local/bin/tbsx
+        open_existing /usr/local/bin/tbsx
     elif [ -f /etc/tsubasa-x/installed.json ] && [ -x /usr/local/bin/tsux ]; then
         echo '检测到旧版 tsux，进入现有管理菜单（不会自动升级）。'
-        exec /usr/local/bin/tsux
+        open_existing /usr/local/bin/tsux
     fi
     # The normal one-line entry installs the tools only. All node settings
     # belong to the installed menu, after the installer releases its lock.
@@ -49,28 +84,7 @@ printf '\n  Tsubasa-X    %s / %s    测试版\n\n' "$init" "$(uname -m)"
 echo '  新装使用 Wire v2，兼容 310 系列。请确认第三方客户端已适配，Wire v1 无法连接。'
 if [ ! -c /dev/net/tun ]; then modprobe tun 2>/dev/null || :; fi
 [ -c /dev/net/tun ] || fail '找不到 TUN 虚拟网卡设备，请到 VPS 控制台启用 TUN，或联系服务商。'
-missing=0
-for cmd in ss ip iptables sysctl; do command -v "$cmd" >/dev/null || missing=1; done
-ip -j -4 route show default >/dev/null 2>&1 || missing=1
-if [ ! -x /usr/bin/python3 ] || [ "$missing" = 1 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-    echo '  需要补齐 Python、网络工具和 CA 证书。'
-    while :; do
-        printf '  安装缺失依赖？ [Y/n · 回车默认 Y] '
-        read -r answer || fail '未收到确认，请使用交互式终端。'
-        case "$answer" in
-            ''|y|Y|yes|YES|是) break;;
-            n|N|no|NO|否) fail '已取消安装。';;
-            *) echo '  请输入 Y 或 N，或回车继续。';;
-        esac
-    done
-    if [ "$init" = OpenRC ]; then
-        apk add --no-cache python3 iproute2 iptables ca-certificates || fail 'apk 安装失败，请检查 Alpine main 软件源和网络。'
-    else
-        command -v apt-get >/dev/null || fail '请手动安装 python3、iproute2、iptables、procps、ca-certificates。'
-        apt-get update
-        apt-get install --no-install-recommends -y python3 iproute2 iptables procps ca-certificates
-    fi
-fi
+ensure_dependencies
 set -- install "$@"
 fi
 /usr/bin/python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else "需要 Python 3.10 或更高版本")'

@@ -4,6 +4,7 @@ import io
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,45 @@ from urllib.parse import urlsplit, unquote
 from unittest.mock import patch
 import tbsx as t
 from tbsx import confirm as real_confirm
+
+
+class InstallerDependencies(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('sh'), 'requires sh')
+    def test_automatic_packages(self):
+        from build import HEADER
+        helpers = HEADER[HEADER.index('missing_packages()'):HEADER.index('main() {')]
+        helpers = (helpers.replace('[ -x /usr/bin/python3 ]', 'true')
+                   .replace('[ -s /etc/ssl/certs/ca-certificates.crt ]', 'true')
+                   .replace('[ -f /etc/alpine-release ]', '[ "$os" = alpine ]')
+                   .replace('command -v ', 'available '))
+        mocks = """
+available() {
+    case " $missing " in *" $1 "*) return 1;; esac
+    return 0
+}
+ip() { available ip; }
+apt-get() {
+    echo "apt-get $*"
+    if [ "$1" = install ]; then
+        [ "$DEBIAN_FRONTEND" = noninteractive ] || return 1
+        missing=
+    fi
+}
+apk() { echo "apk $*"; missing=; }
+"""
+        for os_name, missing, expected in [
+            ('debian', '', []),
+            ('debian', 'iptables', ['apt-get update',
+             'apt-get install --no-install-recommends --no-remove -y iptables']),
+            ('alpine', 'ip ss sysctl iptables', ['apk add --no-cache iproute2 iptables procps-ng']),
+        ]:
+            with self.subTest(os=os_name, missing=missing):
+                script = helpers + mocks + '\nos=$1; missing=$2; ensure_dependencies; ensure_dependencies'
+                p = subprocess.run(['sh', '-ec', script, 'test', os_name, missing],
+                                   stdin=subprocess.DEVNULL, capture_output=True, encoding='utf8')
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual([line for line in p.stdout.splitlines()
+                                  if line.startswith(('apt-get ', 'apk '))], expected)
 
 
 def line(i='01', port='15300-15307'):
